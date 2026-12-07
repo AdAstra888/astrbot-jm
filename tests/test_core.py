@@ -1352,7 +1352,7 @@ def test_status_command(tmp_path: Path):
 
     plugin = build_plugin(tmp_path)
     res = asyncio.run(plugin._accept_status(_FakeEvent(user="u1"), []))
-    assert res and "v3.6.3" in res[0].text and "主=api" in res[0].text
+    assert res and "v3.6.4" in res[0].text and "主=api" in res[0].text and "jmcomic=" in res[0].text
 
 
 def test_call_jm_fallback_when_build_client_fails(tmp_path: Path):
@@ -1921,6 +1921,121 @@ def test_pica_space_flags_explicit_search_and_expired_alias(tmp_path: Path):
         raise AssertionError("应当抛出 PicaAuthError")
 
 
+def test_progress_downloader_rotates_domain_on_empty_photo(tmp_path: Path):
+    import asyncio
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+
+    class _FakeClient:
+        def __init__(self, responses_by_domain):
+            self.domain_list = ["bad.example.com", "good.example.com"]
+            self.CLIENT_CACHE = {"stale": True}
+            self.responses = responses_by_domain
+            self.failed = []
+            self.tried = []
+
+        def _record_domain_failure(self, domain, use_image=False):
+            self.failed.append(domain)
+
+        def get_photo_detail(self, photo_id, fetch_album=False):
+            cur = self.domain_list[0]
+            self.tried.append(cur)
+            assert self.CLIENT_CACHE is None, "重试前应临时绕过 CLIENT_CACHE"
+            return _types.SimpleNamespace(
+                photo_id=photo_id,
+                page_arr=list(self.responses.get(cur, [])),
+                data_original_domain="cdn.example.com",
+                from_album=None,
+                save_path="",
+            )
+
+    async def scenario():
+        reporter = plugin_module._ProgressReporter(plugin, _FakeEvent(), "1448634", None, 1)
+        dler_cls = plugin._create_downloader(None, reporter)
+        dler = dler_cls()
+        dler.client = _FakeClient({"good.example.com": ["00001.webp", "00002.webp"]})
+
+        fake_album = object()
+        photo = _types.SimpleNamespace(
+            photo_id="1448634",
+            page_arr=[],
+            from_album=fake_album,
+            save_path="/tmp/1448634/001_1448634",
+        )
+        dler.before_photo(photo)
+        assert photo.page_arr == ["00001.webp", "00002.webp"]
+        assert photo.from_album is fake_album
+        assert photo.save_path == "/tmp/1448634/001_1448634"
+        assert dler.client.tried == ["good.example.com"]
+        assert dler.client.failed == ["bad.example.com"]
+        assert dler.client.CLIENT_CACHE == {"stale": True}
+
+        # 全部节点均返回空图片列表时，应抛异常而不是静默成功
+        dler.client = _FakeClient({})
+        empty_photo = _types.SimpleNamespace(photo_id="1448634", page_arr=[], from_album=fake_album, save_path="")
+        try:
+            dler.before_photo(empty_photo)
+        except RuntimeError as exc:
+            assert "空图片列表" in str(exc)
+        else:
+            raise AssertionError("全部节点均为空时应抛异常")
+
+    asyncio.run(scenario())
+
+
+def test_jm_download_zero_images_triggers_fallback_and_clear_error(tmp_path: Path):
+    import asyncio
+    import threading
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_client_impl = "api"
+    plugin.jm_fallback_client = True
+
+    empty_dir = plugin._user_base_dir("u1", create=True) / "1448634" / "001_1448634"
+    empty_dir.mkdir(parents=True)
+
+    class _Album:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, i):
+            return "p1"
+
+    tried = []
+    orig_download = plugin_module.download_album
+
+    def _fake_download_album(album_id, option, **kwargs):
+        tried.append(option.impl)
+        # 模拟旧版 jmcomic 静默返回 0 图、0 异常
+        return (
+            _Album(),
+            _types.SimpleNamespace(download_failed_image=[], download_failed_photo=[]),
+        )
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        return _types.SimpleNamespace(
+            impl=impl_override,
+            decide_image_save_dir=lambda p: str(empty_dir),
+        )
+
+    plugin_module.download_album = _fake_download_album
+    try:
+        plugin._get_option = _fake_get_option
+        ev = _FakeEvent()
+        res = asyncio.run(
+            plugin._download_and_send(ev, "1448634", False, None, 85, 0, {"cancel": threading.Event()})
+        )
+    finally:
+        plugin_module.download_album = orig_download
+
+    assert res == []
+    assert tried == ["api", "html"], f"零图静默完成也必须自动切备用线路重试: {tried}"
+    joined = "\n".join(str(x) for x in ev.sent)
+    assert "pip install -U jmcomic" in joined and "dir_rule" not in joined, joined
+
+
 def main() -> int:
     import shutil
     import os
@@ -1999,6 +2114,8 @@ def main() -> int:
         test_jm_proxy_normalization_and_reload_restore,
         test_pdf_cache_hit_updates_mtime_for_lru_and_send_file_missing,
         test_pica_space_flags_explicit_search_and_expired_alias,
+        test_progress_downloader_rotates_domain_on_empty_photo,
+        test_jm_download_zero_images_triggers_fallback_and_clear_error,
     ]
     for index, test in enumerate(tests):
         case_dir = base / f"{index:02d}_{test.__name__}"

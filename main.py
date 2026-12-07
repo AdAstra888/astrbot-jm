@@ -2,7 +2,12 @@
 # -*- coding: utf-8 -*-
 
 """
-JMComic & PicACG 下载插件 - 3.6.3
+JMComic & PicACG 下载插件 - 3.6.4
+
+3.6.4 修复（实测 1448634 空章节 0 页下载故障）：
+- 修复 JM 部分 API 节点（如 www.cdnutc.club）对 /chapter 返回空 images=[] 时，旧版 jmcomic (<2.7.14) 不触发重试导致 0 秒结束且误报“请检查 dir_rule”的问题：在 ProgressDownloader.before_photo 主动检测空 page_arr 并自动轮换客户端域名重拉章节，无需强制升级 jmcomic 也能恢复下载
+- 增强零图容错：若主线路未抛出异常但实际未下载到任何图片且磁盘无缓存，自动判定为线路失败并切换备用线路重试，同时在最终失败时透出真实节点错误与当前 jmcomic 版本
+- /jm status 新增当前 jmcomic 版本显示，方便快速排查底层库版本；requirements.txt 最低版本提升至 jmcomic>=2.7.14
 
 3.6.3 修复（第三轮深度源码审计）：
 - 修复 JM 多章本子在未自定义 option_file 时沿用 jmcomic 默认 Bd/Pname 目录规则，导致不同本子的“第1話”等同名章节落入同一目录串页、复用旧本子图片及按章误计清理数量的问题（统一隔离为 Bd / Aid / {Pindex:03d}_{Pid}）
@@ -144,7 +149,7 @@ except ImportError:  # pragma: no cover
     PDF_AVAILABLE = False
     logger.error("PDF 库未安装，请执行: pip install img2pdf Pillow")
 
-VERSION = "3.6.3"
+VERSION = "3.6.4"
 BASE_DIR = Path(__file__).resolve().parent
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
@@ -1226,12 +1231,84 @@ class JmComicPlugin(PicaMixin, Star):
 
         return RangeDownloader
 
-    def _create_downloader(self, chapter_range: Optional[Tuple[int, int]], reporter: "_ProgressReporter"):
+    def _create_downloader(
+        self,
+        chapter_range: Optional[Tuple[int, int]],
+        reporter: "_ProgressReporter",
+        cancel_event: Optional[threading.Event] = None,
+    ):
         base_class = (
             self._create_range_downloader(*chapter_range) if chapter_range else JmDownloader
         )
+        domain_lock = threading.Lock()
 
         class ProgressDownloader(base_class):
+            def _retry_empty_photo_if_needed(self, photo):
+                """兼容旧版 jmcomic (<2.7.14)：部分 JM API 节点对 /chapter 会返回空 images=[]。
+                在此主动轮换客户端域名重拉章节，避免静默下载 0 页；若全部节点仍为空则抛错触发回退。
+                """
+                page_arr = getattr(photo, "page_arr", None)
+                if not isinstance(page_arr, (list, tuple)) or len(page_arr) > 0:
+                    return
+                client = getattr(self, "client", None)
+                get_photo_detail = getattr(client, "get_photo_detail", None)
+                photo_id = getattr(photo, "photo_id", None) or getattr(photo, "id", None)
+                if not callable(get_photo_detail) or not photo_id:
+                    return
+                with domain_lock:
+                    cur_arr = getattr(photo, "page_arr", None)
+                    if isinstance(cur_arr, (list, tuple)) and len(cur_arr) > 0:
+                        return
+                    domains = list(getattr(client, "domain_list", None) or [])
+                    attempts = max(1, min(len(domains) - 1, 4)) if len(domains) > 1 else 1
+                    for attempt in range(attempts):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _JobCancelled()
+                        if len(domains) > 1:
+                            bad_domain = domains[0]
+                            record_fail = getattr(client, "_record_domain_failure", None)
+                            if callable(record_fail):
+                                try:
+                                    record_fail(bad_domain, False)
+                                except Exception:
+                                    pass
+                            domains = domains[1:] + domains[:1]
+                            client.domain_list = list(domains)
+                            logger.warning(
+                                f"章节 {photo_id} 返回空图片列表（节点 {bad_domain} 数据不完整），"
+                                f"自动切换节点 {domains[0]} 重试（{attempt + 1}/{attempts}）"
+                            )
+                        else:
+                            logger.warning(
+                                f"章节 {photo_id} 返回空图片列表，尝试重新拉取（{attempt + 1}/{attempts}）"
+                            )
+                        orig_cache = getattr(client, "CLIENT_CACHE", None)
+                        try:
+                            if orig_cache is not None:
+                                client.CLIENT_CACHE = None
+                            refetched = get_photo_detail(photo_id, False)
+                        except Exception as exc:
+                            logger.warning(f"章节 {photo_id} 切换节点重拉失败: {exc}")
+                            continue
+                        finally:
+                            if orig_cache is not None:
+                                client.CLIENT_CACHE = orig_cache
+                        new_arr = getattr(refetched, "page_arr", None)
+                        if isinstance(new_arr, (list, tuple)) and len(new_arr) > 0:
+                            saved_album = getattr(photo, "from_album", None)
+                            saved_path = getattr(photo, "save_path", "")
+                            refetched.from_album = saved_album
+                            photo.__dict__.update(refetched.__dict__)
+                            if saved_path and not getattr(photo, "save_path", ""):
+                                photo.save_path = saved_path
+                            logger.info(
+                                f"章节 {photo_id} 切换节点重拉成功，获取到 {len(new_arr)} 页图片"
+                            )
+                            return
+                raise RuntimeError(
+                    f"章节 {photo_id} 多个节点均返回空图片列表（JM 节点数据不完整）"
+                )
+
             def before_album(self, album):
                 parent = getattr(super(), "before_album", None)
                 if parent is not None:
@@ -1239,6 +1316,7 @@ class JmComicPlugin(PicaMixin, Star):
                 reporter.start_album(album)
 
             def before_photo(self, photo):
+                self._retry_empty_photo_if_needed(photo)
                 parent = getattr(super(), "before_photo", None)
                 if parent is not None:
                     parent(photo)
@@ -1423,7 +1501,8 @@ class JmComicPlugin(PicaMixin, Star):
         album = None
         failed_images = 0
         failed_photos = 0
-        partial_snapshot: Optional[Tuple[Any, Any, int, int, int]] = None
+        last_failure_reason = ""
+        partial_snapshot: Optional[Tuple[Any, Any, int, int, int, str]] = None
         impls = self._jm_candidate_impls()
         for index, impl in enumerate(impls):
             if cancel_event.is_set():
@@ -1434,7 +1513,14 @@ class JmComicPlugin(PicaMixin, Star):
                 if index + 1 < len(impls):
                     continue
                 if partial_snapshot is not None:
-                    album, option, failed_images, failed_photos, reporter.done_images = partial_snapshot
+                    (
+                        album,
+                        option,
+                        failed_images,
+                        failed_photos,
+                        reporter.done_images,
+                        last_failure_reason,
+                    ) = partial_snapshot
                     break
                 await self._safe_send(event, "无法创建下载配置，请检查 option_file 配置")
                 return []
@@ -1446,7 +1532,7 @@ class JmComicPlugin(PicaMixin, Star):
                 if cancel_event.is_set():
                     control.cancel("用户主动停止")
 
-            downloader_class = self._create_downloader(chapter_range, reporter)
+            downloader_class = self._create_downloader(chapter_range, reporter, cancel_event)
             download_kwargs: Dict[str, Any] = {"downloader": downloader_class}
             if control is not None and _DOWNLOAD_ALBUM_HAS_CONTROL:
                 download_kwargs["control"] = control
@@ -1462,6 +1548,7 @@ class JmComicPlugin(PicaMixin, Star):
             except Exception as exc:
                 if cancel_event.is_set():
                     raise _JobCancelled()
+                last_failure_reason = str(exc)[:180]
                 if index + 1 < len(impls):
                     next_impl = impls[index + 1]
                     logger.warning(
@@ -1477,7 +1564,14 @@ class JmComicPlugin(PicaMixin, Star):
                     logger.warning(
                         f"本子 {album_id} 备用线路（{impl}）补采失败（{exc}），保留前序已下载内容继续打包"
                     )
-                    album, option, failed_images, failed_photos, reporter.done_images = partial_snapshot
+                    (
+                        album,
+                        option,
+                        failed_images,
+                        failed_photos,
+                        reporter.done_images,
+                        last_failure_reason,
+                    ) = partial_snapshot
                     break
                 raise
 
@@ -1486,12 +1580,41 @@ class JmComicPlugin(PicaMixin, Star):
                 album, dler = result[0], result[1]
             else:
                 album = result
-            failed_images = len(getattr(dler, "download_failed_image", []) or [])
-            failed_photos = len(getattr(dler, "download_failed_photo", []) or [])
+            failed_img_list = list(getattr(dler, "download_failed_image", []) or [])
+            failed_photo_list = list(getattr(dler, "download_failed_photo", []) or [])
+            failed_images = len(failed_img_list)
+            failed_photos = len(failed_photo_list)
+            for failed_entry in failed_photo_list + failed_img_list:
+                if isinstance(failed_entry, tuple) and len(failed_entry) >= 2:
+                    last_failure_reason = str(failed_entry[1])[:180]
+                    break
+
+            selected_now = self._select_photos(album, chapter_range) if (album is not None and len(album) > 0) else []
+            if selected_now and failed_images == 0 and failed_photos == 0 and reporter.done_images == 0:
+                # 兜底检测：某些旧版 jmcomic 或坏节点会静默返回 0 页而不抛异常，检查磁盘确实无图则视作本线路失败
+                disk_files, _ = await asyncio.to_thread(self._collect_album_images, option, selected_now)
+                if not disk_files:
+                    failed_photos = len(selected_now)
+                    last_failure_reason = "该线路未获取到任何图片（JM 节点可能返回了空章节数据）"
+
             if album is not None and len(album) > 0:
-                partial_snapshot = (album, option, failed_images, failed_photos, reporter.done_images)
+                partial_snapshot = (
+                    album,
+                    option,
+                    failed_images,
+                    failed_photos,
+                    reporter.done_images,
+                    last_failure_reason,
+                )
             elif partial_snapshot is not None and index + 1 >= len(impls):
-                album, option, failed_images, failed_photos, reporter.done_images = partial_snapshot
+                (
+                    album,
+                    option,
+                    failed_images,
+                    failed_photos,
+                    reporter.done_images,
+                    last_failure_reason,
+                ) = partial_snapshot
                 break
             if (failed_images > 0 or failed_photos > 0) and index + 1 < len(impls):
                 next_impl = impls[index + 1]
@@ -1525,13 +1648,6 @@ class JmComicPlugin(PicaMixin, Star):
             )
             return []
 
-        if failed_images > 0 or failed_photos > 0:
-            await self._safe_send(
-                event,
-                f"提示：仍有少量资源多次重试下载失败（缺图 {failed_images} / 缺章 {failed_photos}），已跳过继续打包",
-            )
-
-        reporter.finish(f"图片下载完成（{reporter.done_images} 页），正在整理文件…")
         image_files, dirs = await asyncio.to_thread(self._collect_album_images, option, photos)
         if not image_files:
             fallback = await asyncio.to_thread(self._fallback_album_dir, user_id, album_id)
@@ -1539,10 +1655,34 @@ class JmComicPlugin(PicaMixin, Star):
                 image_files = await asyncio.to_thread(self._iter_image_files, fallback)
                 dirs = [fallback]
         if not image_files:
-            await self._safe_send(event, "下载完成但没有找到图片，请开启 enable_jm_log 后检查 dir_rule")
+            if reporter.done_images > 0:
+                await self._safe_send(
+                    event,
+                    "下载完成但没有找到图片，请开启 enable_jm_log 后检查自定义 option_file 的 dir_rule",
+                )
+            else:
+                jm_ver = getattr(jmcomic, "__version__", "未知")
+                reason_line = f"\n详情：{last_failure_reason}" if last_failure_reason else ""
+                await self._safe_send(
+                    event,
+                    f"未能下载到任何图片（jmcomic={jm_ver}）。{reason_line}\n"
+                    f"常见原因：JM 节点返回空章节数据或图床均不可达。\n"
+                    f"建议：1) 在 AstrBot 环境中升级 jmcomic：pip install -U jmcomic；"
+                    f"2) 检查/切换 jm_proxy 后重试；3) 开启 enable_jm_log 查看节点日志。",
+                )
             return []
         if cancel_event.is_set():
             raise _JobCancelled()
+
+        if failed_images > 0 or failed_photos > 0:
+            await self._safe_send(
+                event,
+                f"提示：仍有少量资源多次重试下载失败（缺图 {failed_images} / 缺章 {failed_photos}），已跳过继续打包",
+            )
+
+        reporter.finish(
+            f"图片准备完成（{max(reporter.done_images, len(image_files))} 页），正在整理文件…"
+        )
 
         user_dir = self._user_base_dir(user_id, create=True)
         album_root = self._common_album_root(dirs, user_dir)
@@ -2413,10 +2553,11 @@ class JmComicPlugin(PicaMixin, Star):
             if self.jm_proxy.lower() in {"direct", "none", "off", "直连"}
             else ("已配置" if self.jm_proxy else "跟随系统/直连")
         )
+        jm_ver = getattr(jmcomic, "__version__", "未知")
         lines = [
             f"【JM & 哔咔插件状态 v{VERSION}】",
             f"访问模式：{mode_text}（用户白名单：{user_wl}）",
-            f"JM 线路：主={self.jm_client_impl}，自动切换={'开' if self.jm_fallback_client else '关'}，超时={self.jm_timeout}s，重试={self.jm_retry_times}次",
+            f"JM 线路：主={self.jm_client_impl}，自动切换={'开' if self.jm_fallback_client else '关'}，超时={self.jm_timeout}s，重试={self.jm_retry_times}次 | jmcomic={jm_ver}",
             f"JM 代理：{jm_proxy_label} | 自定义 option_file：{'已启用' if self.option_file else '未启用'}",
             f"哔咔状态：{'已配置' if self._pica_configured() else '未配置'} | 默认通道={pica_channel} | 代理={'已配置' if self._pica_str('pica_proxy') else '直连'}",
             f"磁盘剩余：{free_text} | PDF 缓存：{pdf_cnt}/{self.pdf_cache_max}",
