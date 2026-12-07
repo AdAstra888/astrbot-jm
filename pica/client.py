@@ -73,7 +73,10 @@ class PicaClient:
     ):
         self.account = (account or "").strip()
         self.password = password or ""
-        self.proxy = (proxy or "").strip()
+        raw_proxy = (proxy or "").strip()
+        if raw_proxy and "://" not in raw_proxy:
+            raw_proxy = "http://" + raw_proxy
+        self.proxy = raw_proxy
         self.verify_ssl = bool(verify_ssl)
         self.token_file = Path(token_file) if token_file else None
         self.timeout = max(10, int(timeout))
@@ -245,6 +248,8 @@ class PicaClient:
         async with self._login_lock:
             if self.token and not force:
                 return self.token
+            if force and (not self.account or not self.password):
+                raise PicaAuthError("手动配置的 pica_token 已失效，请更新 pica_token 或改用账号密码登录")
             return await self.login()
 
     async def login(self) -> str:

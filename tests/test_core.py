@@ -1350,7 +1350,121 @@ def test_status_command(tmp_path: Path):
 
     plugin = build_plugin(tmp_path)
     res = asyncio.run(plugin._accept_status(_FakeEvent(user="u1"), []))
-    assert res and "v3.6.0" in res[0].text and "主=api" in res[0].text
+    assert res and "v3.6.1" in res[0].text and "主=api" in res[0].text
+
+
+def test_call_jm_fallback_when_build_client_fails(tmp_path: Path):
+    import asyncio
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_client_impl = "api"
+    plugin.jm_fallback_client = True
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        if impl_override == "api":
+            def _boom():
+                raise RuntimeError("api domain init network failure")
+            return _types.SimpleNamespace(build_jm_client=_boom)
+        return _types.SimpleNamespace(
+            build_jm_client=lambda: _types.SimpleNamespace(ping=lambda: "html-ok")
+        )
+
+    plugin._get_option = _fake_get_option
+    val, _opt, _cli, used = asyncio.run(
+        plugin._call_jm_with_fallback("u1", "初始化回退", lambda c, _o: c.ping(), timeout=10)
+    )
+    assert val == "html-ok" and used == "html"
+
+
+def test_pica_proxy_normalization_and_token_only_expiry(tmp_path: Path):
+    import asyncio
+
+    from pica.client import PicaAuthError, PicaClient
+
+    client = PicaClient(token="manual-expired-tok", proxy="127.0.0.1:7890")
+    assert client.proxy == "http://127.0.0.1:7890"
+    try:
+        asyncio.run(client.ensure_token(force=True))
+    except PicaAuthError as exc:
+        assert "pica_token" in str(exc)
+    else:
+        raise AssertionError("纯 token 模式 force=True 应抛出 PicaAuthError")
+
+
+def test_jm_rand_uses_collected_candidates_if_later_page_fails(tmp_path: Path):
+    import asyncio
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_fallback_client = False
+    calls = {"rank": 0}
+
+    class _Client:
+        @staticmethod
+        def day_ranking(page=1):
+            calls["rank"] += 1
+            if calls["rank"] == 1:
+                return _types.SimpleNamespace(content=[("9001", "第一页好本子")])
+            raise RuntimeError("second page timeout")
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        return _types.SimpleNamespace(build_jm_client=lambda: _Client())
+
+    details = []
+
+    async def _fake_detail(event, aid):
+        details.append(aid)
+        return True
+
+    plugin._get_option = _fake_get_option
+    plugin._do_detail = _fake_detail
+    asyncio.run(plugin._do_rand(_FakeEvent(), "day", ""))
+    assert details == ["9001"] and "9001" in plugin._sent_albums
+
+
+def test_help_and_stop_enforce_access_control(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    plugin.private_only = True
+
+    async def run():
+        ev_jm_help = _FakeEvent(user="u1", message="/jm help", group_id="g1")
+        out1 = [item async for item in plugin.command_jm(ev_jm_help)]
+        assert out1 and "私聊" in out1[0].text
+
+        ev_jm_stop = _FakeEvent(user="u1", message="/jm stop", group_id="g1")
+        out2 = [item async for item in plugin.command_jm(ev_jm_stop)]
+        assert out2 and "私聊" in out2[0].text
+
+        ev_pica_help = _FakeEvent(user="u1", message="/pica help", group_id="g1")
+        out3 = [item async for item in plugin.command_pica(ev_pica_help)]
+        assert out3 and "私聊" in out3[0].text
+
+    asyncio.run(run())
+
+
+def test_pdf_cache_hit_resets_render_skipped(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    src = tmp_path / "imgs"
+    src.mkdir()
+    good = src / "1.jpg"
+    bad = src / "2.jpg"
+    Image.new("RGB", (30, 30), (10, 20, 30)).save(good)
+    bad.write_bytes(b"broken")
+
+    job1 = {}
+    pdf1 = asyncio.run(plugin._build_pdf("u1", "555", None, 80, 0, [good, bad], job=job1))
+    assert pdf1 and job1["render_skipped"] == 1
+
+    # 第二次命中缓存时不应继承旧的 skipped=1
+    job2 = {}
+    pdf2 = asyncio.run(plugin._build_pdf("u1", "555", None, 80, 0, [good, bad], job=job2))
+    assert pdf2 == pdf1
+    assert job2["render_skipped"] == 0 and plugin._last_render_skipped == 0
 
 
 def main() -> int:
@@ -1415,6 +1529,11 @@ def main() -> int:
         test_pica_send_failure_does_not_falsely_downgrade,
         test_clean_non_admin_only_cleans_own_dir,
         test_status_command,
+        test_call_jm_fallback_when_build_client_fails,
+        test_pica_proxy_normalization_and_token_only_expiry,
+        test_jm_rand_uses_collected_candidates_if_later_page_fails,
+        test_help_and_stop_enforce_access_control,
+        test_pdf_cache_hit_resets_render_skipped,
     ]
     for index, test in enumerate(tests):
         case_dir = base / f"{index:02d}_{test.__name__}"

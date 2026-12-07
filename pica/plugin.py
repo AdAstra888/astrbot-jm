@@ -610,10 +610,21 @@ class PicaMixin:
             used_size,
             image_files,
             spec_override=spec_token,
+            job=job,
         )
         if pdf_path is None:
             await self._safe_send(event, "PDF 生成失败")
             return []
+
+        cacheable = self._pdf_output_path(
+            user_id,
+            album_id,
+            range_tuple,
+            used_quality,
+            used_size,
+            spec_override=spec_token,
+        )[1]
+        oversized_uncached: Optional[Path] = None
 
         # 发送前检查文件大小，只在真正超限时降质重试，避免把网络/路径报错误当成文件过大
         if self._over_limit(pdf_path):
@@ -633,32 +644,29 @@ class PicaMixin:
                         fallback_size,
                         image_files,
                         spec_override=spec_token,
+                        job=job,
                     )
                 except Exception as exc:
                     logger.warning("哔咔降级生成 PDF 失败: %s", exc)
                     alt_path = None
                 if alt_path is not None and not self._over_limit(alt_path):
+                    if not cacheable and pdf_path != alt_path:
+                        oversized_uncached = pdf_path
                     pdf_path = alt_path
                     used_quality, used_size = fallback_quality, fallback_size
 
-        skipped_note = (
-            f"，跳过 {getattr(self, '_last_render_skipped', 0)} 张损坏图片"
-            if getattr(self, "_last_render_skipped", 0) > 0
-            else ""
-        )
+        skipped_cnt = int(job.get("render_skipped", 0))
+        skipped_note = f"，跳过 {skipped_cnt} 张损坏图片" if skipped_cnt > 0 else ""
         downgrade_note = f"，质量={used_quality}，已自动降级" if used_quality != quality else ""
         caption = f"哔咔《{title}》（{self._chapter_spec_label(spec)}{downgrade_note}{skipped_note}）："
+        if oversized_uncached is not None:
+            try:
+                oversized_uncached.unlink(missing_ok=True)
+            except OSError:
+                pass
         sent = await self._send_file(event, pdf_path, caption)
         if sent:
             self._mark_album_sent(album_id)
-            cacheable = self._pdf_output_path(
-                user_id,
-                album_id,
-                range_tuple,
-                used_quality,
-                used_size,
-                spec_override=spec_token,
-            )[1]
             if not cacheable:
                 cleanup_targets.append(pdf_path)
             cleanup_targets.extend(album_cleanup)
@@ -957,6 +965,9 @@ class PicaMixin:
     # 入口
     # ------------------------------------------------------------------
     async def _accept_pica_entry(self, event: AstrMessageEvent) -> List[Any]:
+        denied = self._check_access(event)
+        if denied:
+            return [event.plain_result(denied)]
         sub, args = self._split_pica_subcommand(event.message_str)
         user_key = self._safe_user_dir(event.get_sender_id())
         if sub == "search" and args and args[0].isdigit():
@@ -975,9 +986,6 @@ class PicaMixin:
                     "哔咔未配置账号：请在插件配置里填 pica_account / pica_password"
                 )
             ]
-        denied = self._check_access(event)
-        if denied:
-            return [event.plain_result(denied)]
         if sub == "stop":
             return await self._accept_stop(event, args)
         if sub == "clean":

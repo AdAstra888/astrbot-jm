@@ -2,7 +2,15 @@
 # -*- coding: utf-8 -*-
 
 """
-JMComic & PicACG 下载插件 - 3.6.0
+JMComic & PicACG 下载插件 - 3.6.1
+
+3.6.1 修复：
+- 修复 _call_jm_with_fallback 在事件循环同步调用 build_jm_client() 导致网络卡顿阻塞及跳过回退的问题
+- 修复 jm_proxy 未同步到 JmModuleConfig.DEFAULT_PROXIES 导致网页端自动发现域名不走代理的问题
+- 修复 enable_jm_log 重载后无法重新开启、option_file 列表型 domain 切换线路串域名的问题
+- 修复 PDF 缓存命中及高并发下 _last_render_skipped 状态串读与非缓存超大原 PDF 残留问题
+- 修复 /jm rand 首页已获候选但后续分页失败时整次中断的问题
+- 修复哔咔纯 token 过期报错、pica_proxy 缺协议头报错及 help/stop 绕过访问控制的问题
 
 3.6.0 主要变更（私聊定位 + 获取资源稳定性全面加固）：
 - 私聊优先访问控制：新增 private_only（默认开启，仅限私聊）与 allowed_users 白名单
@@ -119,7 +127,7 @@ except ImportError:  # pragma: no cover
     PDF_AVAILABLE = False
     logger.error("PDF 库未安装，请执行: pip install img2pdf Pillow")
 
-VERSION = "3.6.0"
+VERSION = "3.6.1"
 BASE_DIR = Path(__file__).resolve().parent
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
@@ -268,13 +276,17 @@ class JmComicPlugin(PicaMixin, Star):
         self.jm_domains = self._config_str_list("jm_domains")
         self.jm_cookies = str(self.config.get("jm_cookies", "") or "").strip()
         self._last_render_skipped = 0
+        self._apply_global_jm_proxy()
 
         self.sent_albums_path = self.global_base_dir / "sent_albums.json"
         self._sent_albums: Dict[str, float] = self._load_sent_albums()
         # 列表里的临时序号：{user_key: {"platform","ids","at"}}，只放内存，30 分钟过期
         self._recent_ids: Dict[str, Dict[str, Any]] = {}
 
-        if not self._config_bool("enable_jm_log", False):
+        if self._config_bool("enable_jm_log", False):
+            if hasattr(JmModuleConfig, "FLAG_ENABLE_JM_LOG"):
+                JmModuleConfig.FLAG_ENABLE_JM_LOG = True
+        else:
             JmModuleConfig.disable_jm_log()
 
         self._background_tasks: set = set()
@@ -603,6 +615,22 @@ class JmComicPlugin(PicaMixin, Star):
             return {"http": proxy, "https": proxy}
         return proxy
 
+    def _apply_global_jm_proxy(self):
+        """把 jm_proxy 同步给 JmModuleConfig.DEFAULT_PROXIES，确保 HTML 域名发现同样走代理。"""
+        proxies = self._normalize_jm_proxy(self.jm_proxy)
+        if proxies is None or not hasattr(JmModuleConfig, "DEFAULT_PROXIES"):
+            return
+        if isinstance(proxies, dict):
+            JmModuleConfig.DEFAULT_PROXIES = dict(proxies)
+        elif isinstance(proxies, str):
+            proxy_builder = getattr(jmcomic, "ProxyBuilder", None)
+            build_by_str = getattr(proxy_builder, "build_by_str", None)
+            if callable(build_by_str):
+                try:
+                    JmModuleConfig.DEFAULT_PROXIES = build_by_str(proxies)
+                except Exception as exc:
+                    logger.warning(f"同步全局 JM 代理失败: {exc}")
+
     def _build_jm_option_dict(self, impl: Optional[str] = None) -> Dict[str, Any]:
         active_impl = (impl or self.jm_client_impl or "api").strip().lower()
         if active_impl not in {"api", "html"}:
@@ -639,7 +667,13 @@ class JmComicPlugin(PicaMixin, Star):
             if self.option_file and Path(self.option_file).exists():
                 option = await asyncio.to_thread(create_option_by_file, self.option_file)
                 if impl_override and hasattr(option, "client") and hasattr(option.client, "impl"):
-                    option.client.impl = impl_override
+                    original_impl = str(getattr(option.client, "impl", "") or "").strip().lower()
+                    if original_impl != impl_override:
+                        option.client.impl = impl_override
+                        # 若自定义 option_file 的 domain 写成 list/str，切换线路时清掉以免把网页域名喂给 api
+                        existing_domain = getattr(option.client, "domain", None)
+                        if isinstance(existing_domain, (list, str)):
+                            option.client.domain = []
             else:
                 option_dict = self._build_jm_option_dict(impl=impl_override)
                 construct = getattr(JmOption, "construct", None)
@@ -715,7 +749,7 @@ class JmComicPlugin(PicaMixin, Star):
         invoke,
         timeout: Optional[int] = None,
     ):
-        """按主/备客户端顺序执行 JM 请求，失败时自动在 api ⇄ html 间切换重试。"""
+        """按主/备客户端顺序执行 JM 请求，build_jm_client 放入线程池并受超时与自动回退保护。"""
         effective_timeout = timeout or max(45, self.jm_timeout * 2)
         impls = self._jm_candidate_impls()
         last_exc: Optional[Exception] = None
@@ -724,10 +758,13 @@ class JmComicPlugin(PicaMixin, Star):
             if option is None:
                 last_exc = RuntimeError("无法创建下载配置")
                 continue
-            client = option.build_jm_client()
             try:
-                result = await self._safe_call_with_timeout(
-                    lambda c=client, o=option: invoke(c, o),
+                def _run_with_client(o=option):
+                    c = o.build_jm_client()
+                    return invoke(c, o), c
+
+                result, client = await self._safe_call_with_timeout(
+                    _run_with_client,
                     effective_timeout,
                 )
                 return result, option, client, impl
@@ -1007,7 +1044,11 @@ class JmComicPlugin(PicaMixin, Star):
         max_size: int,
         image_files: List[Path],
         spec_override: Optional[str] = None,
+        job: Optional[Dict[str, Any]] = None,
     ) -> Optional[Path]:
+        self._last_render_skipped = 0
+        if job is not None:
+            job["render_skipped"] = 0
         target, cacheable = self._pdf_output_path(
             user_id, album_id, chapter_range, quality, max_size, spec_override=spec_override
         )
@@ -1020,6 +1061,8 @@ class JmComicPlugin(PicaMixin, Star):
             self._render_pdf_detailed, image_files, temp_target, quality, max_size
         )
         self._last_render_skipped = skipped
+        if job is not None:
+            job["render_skipped"] = skipped
         if not ok:
             temp_target.unlink(missing_ok=True)
             raise RuntimeError(f"PDF 生成失败: {error}")
@@ -1370,7 +1413,7 @@ class JmComicPlugin(PicaMixin, Star):
         if cancel_event.is_set():
             raise _JobCancelled()
         pdf_path = await self._build_pdf(
-            user_id, album_id, chapter_range, quality, max_size, image_files
+            user_id, album_id, chapter_range, quality, max_size, image_files, job=job
         )
         if pdf_path is None:
             await self._safe_send(event, "PDF 生成失败，请查看日志")
@@ -1378,6 +1421,7 @@ class JmComicPlugin(PicaMixin, Star):
         reporter.finish("PDF 已生成，正在发送…")
 
         sent_quality, sent_size = quality, max_size
+        oversized_uncached: Optional[Path] = None
         if self._over_limit(pdf_path):
             fallback_quality = max(40, quality - 30)
             fallback_size = max_size or 1600
@@ -1394,21 +1438,30 @@ class JmComicPlugin(PicaMixin, Star):
                         fallback_quality,
                         fallback_size,
                         image_files,
+                        job=job,
                     )
                 except Exception as exc:
                     logger.warning(f"降级生成 PDF 失败: {exc}")
                     alt_path = None
                 if alt_path is not None and not self._over_limit(alt_path):
+                    if not cacheable and pdf_path != alt_path:
+                        oversized_uncached = pdf_path
                     pdf_path = alt_path
                     sent_quality, sent_size = fallback_quality, fallback_size
 
-        skipped_note = f"，跳过 {self._last_render_skipped} 张损坏图片" if self._last_render_skipped > 0 else ""
+        skipped_cnt = int(job.get("render_skipped", 0))
+        skipped_note = f"，跳过 {skipped_cnt} 张损坏图片" if skipped_cnt > 0 else ""
         caption = (
             f"本子 {album_id} 下载完成，已转换为 PDF"
             f"（质量={sent_quality}{'，已自动降级' if sent_quality != quality else ''}{skipped_note}）："
         )
         if cancel_event.is_set():
             raise _JobCancelled()
+        if oversized_uncached is not None:
+            try:
+                oversized_uncached.unlink(missing_ok=True)
+            except OSError:
+                pass
         if await self._send_file(event, pdf_path, caption):
             self._mark_album_sent(album_id)
             if not cacheable:
@@ -1743,6 +1796,7 @@ class JmComicPlugin(PicaMixin, Star):
             seen_candidates = set()
             last_client = None
 
+            last_page_err: Optional[Exception] = None
             for page in pages_to_try:
                 def fetch_page(client, _o, p=page):
                     if keyword:
@@ -1761,12 +1815,20 @@ class JmComicPlugin(PicaMixin, Star):
                         return client.week_ranking(page=p)
                     return client.day_ranking(page=p)
 
-                result, _opt, client, _impl = await self._call_jm_with_fallback(
-                    user_id,
-                    "随机榜单",
-                    fetch_page,
-                    timeout=max(60, self.jm_timeout * 2),
-                )
+                try:
+                    result, _opt, client, _impl = await self._call_jm_with_fallback(
+                        user_id,
+                        "随机榜单",
+                        fetch_page,
+                        timeout=max(60, self.jm_timeout * 2),
+                    )
+                except Exception as exc:
+                    last_page_err = exc
+                    if candidates:
+                        logger.warning(f"/jm rand 翻页 {page} 失败，改用已收集的 {len(candidates)} 个候选: {exc}")
+                        break
+                    logger.warning(f"/jm rand 抓取第 {page} 页失败，尝试其他页: {exc}")
+                    continue
                 last_client = client
                 content = result.content if hasattr(result, "content") else list(result or [])
                 for item in content:
@@ -1778,6 +1840,8 @@ class JmComicPlugin(PicaMixin, Star):
                     break
 
             if not candidates:
+                if last_page_err is not None and last_client is None:
+                    raise last_page_err
                 await self._safe_send(
                     event, "这批都推荐过了，等会儿再试；也可以换个关键词：/jm rand 关键词"
                 )
@@ -2134,6 +2198,9 @@ class JmComicPlugin(PicaMixin, Star):
         return [event.plain_result(f"正在从{label}随机挑选可用本子…")]
 
     async def _accept_stop(self, event: AstrMessageEvent, args: List[str]):
+        denied = self._check_access(event)
+        if denied:
+            return [event.plain_result(denied)]
         user_key = self._safe_user_dir(event.get_sender_id())
         job = self._active_jobs.get(user_key)
         if job is None:
@@ -2239,7 +2306,8 @@ class JmComicPlugin(PicaMixin, Star):
         elif sub == "status":
             results = await self._accept_status(event, args)
         else:
-            results = [event.plain_result(self._help_text())]
+            denied = self._check_access(event)
+            results = [event.plain_result(denied or self._help_text())]
         self._stop_event(event)
         for result in results:
             yield result
