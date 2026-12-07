@@ -194,17 +194,23 @@ class PicaClient:
             raise last_error or PicaError("网络请求失败")
 
         assert data is not None
-        code = data.get("code")
-        if code == 200:
+        raw_code = data.get("code")
+        if isinstance(raw_code, int):
+            eff_code = raw_code
+        elif raw_code is not None and str(raw_code).strip().isdigit():
+            eff_code = int(str(raw_code).strip())
+        else:
+            eff_code = status
+        if eff_code == 200:
             return data.get("data") or {}
         message = str(data.get("message") or data.get("error") or f"HTTP {status}")
-        if need_auth and code in (401, 403) and retry_auth:
+        if need_auth and eff_code in (401, 403) and retry_auth:
             await self.ensure_token(force=True)
             return await self._request(method, path, json_body=json_body,
                                        need_auth=need_auth, retry_auth=False)
-        if code in (401, 403):
-            raise PicaAuthError(f"登录状态失效: {message}", code=code)
-        raise PicaError(message, code=code if isinstance(code, int) else None)
+        if eff_code in (401, 403):
+            raise PicaAuthError(f"登录状态失效: {message}", code=eff_code)
+        raise PicaError(message, code=eff_code if isinstance(eff_code, int) else None)
 
     # ------------------------------------------------------------------
     # 登录与 token

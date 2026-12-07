@@ -2,7 +2,15 @@
 # -*- coding: utf-8 -*-
 
 """
-JMComic & PicACG 下载插件 - 3.6.1
+JMComic & PicACG 下载插件 - 3.6.2
+
+3.6.2 修复（第二轮深度源码审计）：
+- 修复 _ProgressReporter.start_album 对未加载 page_arr 的 JmPhotoDetail 调用 len() 恒抛 TypeError 导致进度消息失效的问题，并补齐多线程锁保护与单章页数回填
+- 增强 JM 部分失败容错：download_album 使用 check_exception=False，缺页时优先切备用线路补采缺失图片；彻底失效的单张 CDN 坏图跳过继续出 PDF/ZIP，不再整本报废
+- 修复章节范围超出本子总章数时误走兜底目录或误报 dir_rule 错误的问题
+- 修复哔咔单章拉取 pages 超时（TimeoutError）未按章跳过导致整本中断的问题
+- 修复哔咔接口返回字符串 code 或缺少 code 时的 401/403 鉴权重试判断
+- 修复清理排序并发删文件时 stat() 抛 FileNotFoundError，以及缓存命中发送失败仍写入已发记录的问题
 
 3.6.1 修复：
 - 修复 _call_jm_with_fallback 在事件循环同步调用 build_jm_client() 导致网络卡顿阻塞及跳过回退的问题
@@ -127,15 +135,18 @@ except ImportError:  # pragma: no cover
     PDF_AVAILABLE = False
     logger.error("PDF 库未安装，请执行: pip install img2pdf Pillow")
 
-VERSION = "3.6.1"
+VERSION = "3.6.2"
 BASE_DIR = Path(__file__).resolve().parent
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
 
 try:
-    _DOWNLOAD_ALBUM_HAS_CONTROL = "control" in inspect.signature(download_album).parameters
+    _DOWNLOAD_ALBUM_PARAMS = inspect.signature(download_album).parameters
+    _DOWNLOAD_ALBUM_HAS_CONTROL = "control" in _DOWNLOAD_ALBUM_PARAMS
+    _DOWNLOAD_ALBUM_HAS_CHECK_EXCEPTION = "check_exception" in _DOWNLOAD_ALBUM_PARAMS
 except (TypeError, ValueError):  # pragma: no cover
     _DOWNLOAD_ALBUM_HAS_CONTROL = False
+    _DOWNLOAD_ALBUM_HAS_CHECK_EXCEPTION = False
 
 
 class _JobCancelled(Exception):
@@ -143,7 +154,7 @@ class _JobCancelled(Exception):
 
 
 class _ProgressReporter:
-    """下载进度上报器：在 jmcomic 工作线程中调用，回到事件循环发消息。"""
+    """下载进度上报器：在 jmcomic 多线程工作池中调用，线程安全地回到事件循环发消息。"""
 
     def __init__(
         self,
@@ -160,11 +171,27 @@ class _ProgressReporter:
         self.interval = max(1, interval)
         self.loop = asyncio.get_running_loop()
         self.enabled = plugin.progress_updates
+        self._lock = threading.Lock()
         self._last_emit = 0.0
         self.total_photos = 0
         self.total_images = 0
         self.done_photos = 0
         self.done_images = 0
+
+    @staticmethod
+    def _safe_photo_len(photo) -> int:
+        try:
+            return int(len(photo))
+        except (TypeError, ValueError):
+            return 0
+
+    def reset(self):
+        with self._lock:
+            self._last_emit = 0.0
+            self.total_photos = 0
+            self.total_images = 0
+            self.done_photos = 0
+            self.done_images = 0
 
     def _emit(self, text: str):
         if not self.enabled:
@@ -176,7 +203,7 @@ class _ProgressReporter:
         except RuntimeError:  # 事件循环已关闭（插件卸载）
             pass
 
-    def _throttled(self) -> bool:
+    def _throttled_locked(self) -> bool:
         now = time.monotonic()
         if now - self._last_emit < self.interval:
             return False
@@ -186,33 +213,56 @@ class _ProgressReporter:
     def start_album(self, album):
         try:
             photos = self.plugin._select_photos(album, self.chapter_range)
-            self.total_photos = len(photos)
-            self.total_images = sum(len(photo) for photo in photos)
+            total_photos = len(photos)
+            # 真实 JmAlbumDetail 在 before_album 时 photo.page_arr 尚未拉取（为 None），len(photo) 会抛 TypeError
+            total_images = sum(self._safe_photo_len(photo) for photo in photos)
+            if total_images <= 0 and self.chapter_range is None:
+                try:
+                    total_images = max(0, int(getattr(album, "page_count", 0) or 0))
+                except (TypeError, ValueError):
+                    total_images = 0
             title = str(getattr(album, "title", "") or "").strip()[:40] or self.album_id
-            self._last_emit = time.monotonic()
+            with self._lock:
+                self.total_photos = total_photos
+                self.total_images = total_images
+                self._last_emit = time.monotonic()
+            pages_desc = f" / {total_images} 页" if total_images > 0 else ""
             self._emit(
                 f"开始下载《{title}》\n"
-                f"共 {self.total_photos} 章 / {self.total_images} 页"
+                f"共 {total_photos} 章{pages_desc}"
                 f"（发送「/jm stop」可停止）"
             )
         except Exception as exc:  # 进度失败绝不影响下载
             logger.debug(f"初始化进度失败: {exc}")
 
-    def on_photo(self, photo):
-        self.done_photos += 1
-        if self.total_photos <= 1:  # 单章本子按页报进度
+    def on_photo_start(self, photo):
+        """before_photo 时 photo.page_arr 已加载，可准确补充单章总页数。"""
+        count = self._safe_photo_len(photo)
+        if count <= 0:
             return
-        if self._throttled():
-            percent = int(self.done_photos * 100 / max(1, self.total_photos))
-            self._emit(f"进度 {self.done_photos}/{self.total_photos} 章（{percent}%）")
+        with self._lock:
+            if self.total_photos <= 1 and self.total_images <= 0:
+                self.total_images = count
+
+    def on_photo(self, photo):
+        msg = None
+        with self._lock:
+            self.done_photos += 1
+            if self.total_photos > 1 and self._throttled_locked():
+                percent = min(100, int(self.done_photos * 100 / max(1, self.total_photos)))
+                msg = f"进度 {self.done_photos}/{self.total_photos} 章（{percent}%）"
+        if msg:
+            self._emit(msg)
 
     def on_image(self):
-        self.done_images += 1
-        if self.total_photos > 1 or self.total_images <= 0:
-            return
-        if self._throttled():
-            percent = int(self.done_images * 100 / max(1, self.total_images))
-            self._emit(f"进度 {self.done_images}/{self.total_images} 页（{percent}%）")
+        msg = None
+        with self._lock:
+            self.done_images += 1
+            if self.total_photos <= 1 and self.total_images > 0 and self._throttled_locked():
+                percent = min(100, int(self.done_images * 100 / max(1, self.total_images)))
+                msg = f"进度 {self.done_images}/{self.total_images} 页（{percent}%）"
+        if msg:
+            self._emit(msg)
 
     def finish(self, text: str):
         self._emit(text)
@@ -885,13 +935,20 @@ class JmComicPlugin(PicaMixin, Star):
             return self.pdf_cache_dir / f"{key}.pdf", True
         return self._user_base_dir(user_id, create=True) / "pdfs" / f"{key}.pdf", False
 
+    @staticmethod
+    def _safe_mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
     def _prune_pdf_cache(self):
         if self.pdf_cache_max <= 0:
             return
         try:
             files = sorted(
                 (path for path in self.pdf_cache_dir.glob("*.pdf") if path.is_file()),
-                key=lambda path: path.stat().st_mtime,
+                key=self._safe_mtime,
                 reverse=True,
             )
         except OSError as exc:
@@ -1140,6 +1197,12 @@ class JmComicPlugin(PicaMixin, Star):
                     parent(album)
                 reporter.start_album(album)
 
+            def before_photo(self, photo):
+                parent = getattr(super(), "before_photo", None)
+                if parent is not None:
+                    parent(photo)
+                reporter.on_photo_start(photo)
+
             def after_photo(self, photo):
                 parent = getattr(super(), "after_photo", None)
                 if parent is not None:
@@ -1224,8 +1287,8 @@ class JmComicPlugin(PicaMixin, Star):
             if not pack:
                 cached, cacheable = self._pdf_output_path(user_id, album_id, chapter_range, quality, max_size)
                 if cacheable and cached.exists() and cached.stat().st_size > 0:
-                    await self._send_file(event, cached, f"本子 {album_id} 下载完成（缓存命中，质量={quality}）：")
-                    self._mark_album_sent(album_id)
+                    if await self._send_file(event, cached, f"本子 {album_id} 下载完成（缓存命中，质量={quality}）："):
+                        self._mark_album_sent(album_id)
                     return
 
             free_mb = self._free_space_mb()
@@ -1248,10 +1311,10 @@ class JmComicPlugin(PicaMixin, Star):
                         user_id, album_id, chapter_range, quality, max_size
                     )
                     if cacheable and cached.exists() and cached.stat().st_size > 0:
-                        await self._send_file(
+                        if await self._send_file(
                             event, cached, f"本子 {album_id} 下载完成（缓存命中，质量={quality}）："
-                        )
-                        self._mark_album_sent(album_id)
+                        ):
+                            self._mark_album_sent(album_id)
                         return
 
                 async with self._get_sem():
@@ -1309,10 +1372,14 @@ class JmComicPlugin(PicaMixin, Star):
         )
         option = None
         result = None
+        album = None
+        failed_images = 0
+        failed_photos = 0
         impls = self._jm_candidate_impls()
         for index, impl in enumerate(impls):
             if cancel_event.is_set():
                 raise _JobCancelled()
+            reporter.reset()
             option = await self._get_option_for_impl(user_id, impl)
             if option is None:
                 if index + 1 < len(impls):
@@ -1331,11 +1398,13 @@ class JmComicPlugin(PicaMixin, Star):
             download_kwargs: Dict[str, Any] = {"downloader": downloader_class}
             if control is not None and _DOWNLOAD_ALBUM_HAS_CONTROL:
                 download_kwargs["control"] = control
+            if _DOWNLOAD_ALBUM_HAS_CHECK_EXCEPTION:
+                # 关闭整本强失败：局部缺页时先走备用线路补采，实在拉不到的单张坏图跳过不废整本
+                download_kwargs["check_exception"] = False
 
             job["stage"] = f"下载图片({impl})"
             try:
                 result = await self._safe_call(download_album, album_id, option, **download_kwargs)
-                break
             except (DownloadCancelledException, _JobCancelled, asyncio.CancelledError):
                 raise
             except Exception as exc:
@@ -1354,21 +1423,52 @@ class JmComicPlugin(PicaMixin, Star):
                     continue
                 raise
 
+            dler = None
+            if isinstance(result, tuple) and len(result) == 2:
+                album, dler = result[0], result[1]
+            else:
+                album = result
+            failed_images = len(getattr(dler, "download_failed_image", []) or [])
+            failed_photos = len(getattr(dler, "download_failed_photo", []) or [])
+            if (failed_images > 0 or failed_photos > 0) and index + 1 < len(impls):
+                next_impl = impls[index + 1]
+                logger.warning(
+                    f"本子 {album_id} 在 {impl} 线路存在部分失败（缺章 {failed_photos} / 缺图 {failed_images}），"
+                    f"切换 {next_impl} 补采缺失图片"
+                )
+                await self._safe_send(
+                    event,
+                    f"部分图片下载失败（缺图 {failed_images} / 缺章 {failed_photos}），"
+                    f"正在用备用线路（{next_impl}）自动补采…",
+                )
+                await asyncio.sleep(0.8)
+                continue
+            break
+
         if option is None:
             await self._safe_send(event, "无法创建下载配置，请检查 option_file 配置")
             return []
-        if isinstance(result, tuple) and len(result) == 2:
-            album = result[0]
-        else:
-            album = result
         if album is None or len(album) == 0:
             await self._safe_send(event, "本子无章节，无法确定图片目录")
             return []
         if cancel_event.is_set():
             raise _JobCancelled()
 
-        reporter.finish(f"图片下载完成（{reporter.done_images} 页），正在整理文件…")
         photos = self._select_photos(album, chapter_range)
+        if not photos:
+            await self._safe_send(
+                event,
+                f"本子 {album_id} 共 {len(album)} 章，所选章节范围超出限制",
+            )
+            return []
+
+        if failed_images > 0 or failed_photos > 0:
+            await self._safe_send(
+                event,
+                f"提示：仍有少量资源多次重试下载失败（缺图 {failed_images} / 缺章 {failed_photos}），已跳过继续打包",
+            )
+
+        reporter.finish(f"图片下载完成（{reporter.done_images} 页），正在整理文件…")
         image_files, dirs = await asyncio.to_thread(self._collect_album_images, option, photos)
         if not image_files:
             fallback = await asyncio.to_thread(self._fallback_album_dir, user_id, album_id)
@@ -1520,12 +1620,12 @@ class JmComicPlugin(PicaMixin, Star):
                 album_dirs.extend(path for path in pica_root.iterdir() if path.is_dir())
             except OSError as exc:
                 logger.warning(f"读取哔咔下载目录失败 {pica_root}: {exc}")
-        album_dirs.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        album_dirs.sort(key=self._safe_mtime, reverse=True)
         targets = list(album_dirs[self.max_albums:])
 
         zip_files = sorted(
             (path for path in user_dir.glob("*.zip") if path.is_file()),
-            key=lambda path: path.stat().st_mtime,
+            key=self._safe_mtime,
             reverse=True,
         )
         targets.extend(zip_files[self.max_albums:])
@@ -1534,7 +1634,7 @@ class JmComicPlugin(PicaMixin, Star):
         if pdf_dir.is_dir():
             pdf_files = sorted(
                 (path for path in pdf_dir.glob("*.pdf") if path.is_file()),
-                key=lambda path: path.stat().st_mtime,
+                key=self._safe_mtime,
                 reverse=True,
             )
             targets.extend(pdf_files[self.max_albums:])
@@ -2113,11 +2213,11 @@ class JmComicPlugin(PicaMixin, Star):
         return rank_type, page
 
     async def _accept_download(self, event: AstrMessageEvent, args: List[str], pack: bool):
-        if not pack and not PDF_AVAILABLE:
-            return [event.plain_result("PDF 库未安装，请先执行：pip install img2pdf Pillow")]
         denied = self._check_access(event)
         if denied:
             return [event.plain_result(denied)]
+        if not pack and not PDF_AVAILABLE:
+            return [event.plain_result("PDF 库未安装，请先执行：pip install img2pdf Pillow")]
         try:
             album_id, chapter_range, extra = self._parse_album_command(args, 0)
             alias = self._resolve_alias(self._safe_user_dir(event.get_sender_id()), "jm", album_id)

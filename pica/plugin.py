@@ -337,12 +337,12 @@ class PicaMixin:
                     spec_override=spec_token,
                 )
                 if cacheable and cached.exists() and cached.stat().st_size > 0:
-                    await self._send_file(
+                    if await self._send_file(
                         event,
                         cached,
                         f"哔咔本子 {comic_id} 下载完成（缓存命中，质量={quality}）：",
-                    )
-                    self._mark_album_sent(album_id)
+                    ):
+                        self._mark_album_sent(album_id)
                     return
             free_mb = self._free_space_mb()
             if self.min_free_disk_mb and free_mb is not None and free_mb < self.min_free_disk_mb:
@@ -367,12 +367,12 @@ class PicaMixin:
                         spec_override=spec_token,
                     )
                     if cacheable and cached.exists() and cached.stat().st_size > 0:
-                        await self._send_file(
+                        if await self._send_file(
                             event,
                             cached,
                             f"哔咔本子 {comic_id} 下载完成（缓存命中，质量={quality}）：",
-                        )
-                        self._mark_album_sent(album_id)
+                        ):
+                            self._mark_album_sent(album_id)
                         return
                 async with self._get_sem():
                     if job["cancel"].is_set():
@@ -484,10 +484,13 @@ class PicaMixin:
                 # 接口要的是章节的 order（序号），不是 _id；传 _id 时部分本子会返回 --
                 episode_ref = str(episode.get("order") or index)
                 pages = await self._pica_call(client.pages, comic_id, episode_ref)
-            except PicaError as exc:
-                # 旧章节可能已下架/需要解锁，单章失败不应毁掉整本
-                failed_episodes.append(f"{index}.{ep_title}（{exc}）")
-                logger.warning("哔咔章节 %s 获取失败: %s", index, exc)
+            except (PicaError, asyncio.TimeoutError, TimeoutError) as exc:
+                if cancel_event.is_set():
+                    raise PicaCancelled()
+                # 旧章节可能已下架/需要解锁，或单章接口超时，单章失败不应毁掉整本
+                err_desc = "获取页列表超时" if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else str(exc)
+                failed_episodes.append(f"{index}.{ep_title}（{err_desc}）")
+                logger.warning("哔咔章节 %s 获取失败: %s", index, err_desc)
                 continue
             if not pages:
                 failed_episodes.append(f"{index}.{ep_title}（无图片）")

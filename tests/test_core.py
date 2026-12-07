@@ -1350,7 +1350,7 @@ def test_status_command(tmp_path: Path):
 
     plugin = build_plugin(tmp_path)
     res = asyncio.run(plugin._accept_status(_FakeEvent(user="u1"), []))
-    assert res and "v3.6.1" in res[0].text and "主=api" in res[0].text
+    assert res and "v3.6.2" in res[0].text and "主=api" in res[0].text
 
 
 def test_call_jm_fallback_when_build_client_fails(tmp_path: Path):
@@ -1467,6 +1467,224 @@ def test_pdf_cache_hit_resets_render_skipped(tmp_path: Path):
     assert job2["render_skipped"] == 0 and plugin._last_render_skipped == 0
 
 
+def test_progress_reporter_handles_unfetched_photo_none_len(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    ev = _FakeEvent()
+
+    class _UnfetchedPhoto:
+        page_arr = None
+
+        def __len__(self):
+            return len(self.page_arr)  # 真实 JmPhotoDetail：未拉取时抛 TypeError
+
+    class _Album:
+        title = "真实单章本子"
+        page_count = 0  # 模拟章节范围或缺失 page_count 场景
+
+        def __init__(self):
+            self.photos = [_UnfetchedPhoto()]
+
+        def __len__(self):
+            return len(self.photos)
+
+        def __getitem__(self, i):
+            return self.photos[i]
+
+    async def run():
+        reporter = plugin_module._ProgressReporter(plugin, ev, "777", None, 1)
+        album = _Album()
+        reporter.start_album(album)
+        await asyncio.sleep(0.05)
+        assert ev.sent and "真实单章本子" in ev.sent[0]
+        # before_photo 时 page_arr 已加载，on_photo_start 回填页数
+        loaded = _UnfetchedPhoto()
+        loaded.page_arr = ["001.jpg", "002.jpg"]
+        reporter.on_photo_start(loaded)
+        assert reporter.total_images == 2
+        reporter._last_emit = 0.0
+        reporter.on_image()
+        await asyncio.sleep(0.05)
+        assert any("1/2 页" in str(t) for t in ev.sent), ev.sent
+
+    asyncio.run(run())
+
+
+def test_jm_download_partial_failure_triggers_fallback_and_continues(tmp_path: Path):
+    import asyncio
+    import threading
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_client_impl = "api"
+    plugin.jm_fallback_client = True
+
+    user_dir = plugin._user_base_dir("u1", create=True)
+    photo_dir = user_dir / "888" / "ch1"
+    photo_dir.mkdir(parents=True)
+    Image.new("RGB", (20, 20), (10, 20, 30)).save(photo_dir / "001.jpg")
+
+    class _Album:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, i):
+            return "p1"
+
+    tried_impls = []
+    orig_download = plugin_module.download_album
+
+    def _fake_download_album(album_id, option, **kwargs):
+        tried_impls.append(option.impl)
+        # 两条线都模拟有 1 张图拉不到，但磁盘已有 001.jpg
+        dler = _types.SimpleNamespace(download_failed_image=[("img2", "404")], download_failed_photo=[])
+        return (_Album(), dler)
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        return _types.SimpleNamespace(
+            impl=impl_override,
+            decide_image_save_dir=lambda p: str(photo_dir),
+        )
+
+    sent_files = []
+
+    async def _fake_send_file(event, path, caption):
+        sent_files.append((path, caption))
+        return True
+
+    plugin_module.download_album = _fake_download_album
+    try:
+        plugin._get_option = _fake_get_option
+        plugin._send_file = _fake_send_file
+        ev = _FakeEvent()
+        job = {"cancel": threading.Event()}
+        asyncio.run(plugin._download_and_send(ev, "888", True, None, 85, 0, job))
+    finally:
+        plugin_module.download_album = orig_download
+
+    assert tried_impls == ["api", "html"], tried_impls
+    assert len(sent_files) == 1 and sent_files[0][0].suffix == ".zip"
+    assert any("缺图 1" in str(t) for t in ev.sent), ev.sent
+
+
+def test_jm_download_out_of_range_chapter_shows_clear_error(tmp_path: Path):
+    import asyncio
+    import threading
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_fallback_client = False
+    orig_download = plugin_module.download_album
+
+    class _Album:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            return f"p{i}"
+
+    plugin_module.download_album = lambda aid, opt, **kw: (
+        _Album(),
+        _types.SimpleNamespace(download_failed_image=[], download_failed_photo=[]),
+    )
+    try:
+        async def _fake_opt(user_id=None, impl_override=None):
+            return _types.SimpleNamespace(decide_image_save_dir=lambda p: str(tmp_path))
+
+        plugin._get_option = _fake_opt
+        ev = _FakeEvent()
+        res = asyncio.run(
+            plugin._download_and_send(ev, "123", True, (10, 20), 85, 0, {"cancel": threading.Event()})
+        )
+    finally:
+        plugin_module.download_album = orig_download
+
+    assert res == []
+    assert any("超出限制" in str(t) for t in ev.sent), ev.sent
+
+
+def test_pica_chapter_timeout_skips_only_that_chapter(tmp_path: Path):
+    import asyncio
+    import threading
+
+    plugin = build_plugin(tmp_path)
+
+    class _FakeClient:
+        async def comic(self, comic_id):
+            return {"title": "多章测试", "epsCount": 2}
+
+        async def episodes(self, comic_id):
+            return [
+                {"_id": "e1", "title": "超时章", "order": 1},
+                {"_id": "e2", "title": "正常章", "order": 2},
+            ]
+
+        async def pages(self, comic_id, ep_ref):
+            if str(ep_ref) == "1":
+                raise asyncio.TimeoutError()
+            return [{"media": {"fileServer": "https://x", "path": "1.jpg"}}]
+
+        def image_url(self, page):
+            return "https://x/static/1.jpg"
+
+        async def download_image(self, url, dest):
+            dest.write_bytes(b"ok")
+
+    async def _fake_send(event, path, caption):
+        return True
+
+    plugin._get_pica_client = lambda: _FakeClient()
+    plugin._send_file = _fake_send
+    ev = _FakeEvent()
+    targets = asyncio.run(
+        plugin._pica_download_and_send(ev, "abc123", "all", None, True, 85, 0, {"cancel": threading.Event()})
+    )
+    assert any(str(p).endswith(".zip") for p in targets)
+    assert any("超时" in str(t) for t in ev.sent), ev.sent
+
+
+def test_pica_string_code_401_reauth(tmp_path: Path):
+    import asyncio
+    import json
+
+    from pica.client import PicaClient
+
+    class _Resp:
+        def __init__(self, status, text):
+            self.status = status
+            self._text = text
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def text(self):
+            return self._text
+
+    class _Sess:
+        closed = False
+
+        def __init__(self, resps):
+            self.resps = list(resps)
+
+        def request(self, m, u, **kw):
+            return self.resps.pop(0)
+
+    client = PicaClient(account="u", password="p", token="old", token_file=tmp_path / "tok.json")
+    client._session = _Sess(
+        [
+            _Resp(401, json.dumps({"code": "401", "message": "unauthorized"})),
+            _Resp(200, json.dumps({"code": 200, "data": {"token": "new-tok"}})),
+            _Resp(200, json.dumps({"code": 200, "data": {"comics": []}})),
+        ]
+    )
+    data = asyncio.run(client.leaderboard())
+    assert data == {"comics": []} and client.token == "new-tok"
+
+
 def main() -> int:
     import shutil
     import os
@@ -1534,6 +1752,11 @@ def main() -> int:
         test_jm_rand_uses_collected_candidates_if_later_page_fails,
         test_help_and_stop_enforce_access_control,
         test_pdf_cache_hit_resets_render_skipped,
+        test_progress_reporter_handles_unfetched_photo_none_len,
+        test_jm_download_partial_failure_triggers_fallback_and_continues,
+        test_jm_download_out_of_range_chapter_shows_clear_error,
+        test_pica_chapter_timeout_skips_only_that_chapter,
+        test_pica_string_code_401_reauth,
     ]
     for index, test in enumerate(tests):
         case_dir = base / f"{index:02d}_{test.__name__}"
