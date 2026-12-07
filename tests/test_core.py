@@ -492,17 +492,33 @@ def test_cleanup_expired(tmp_path: Path):
 
 
 class _FakeEvent:
-    def __init__(self, user="u1", message=""):
+    def __init__(self, user="u1", message="", group_id=None, admin=False):
         self.user = user
         self.message_str = message
+        self.group_id = group_id
+        self._admin = admin
         self.sent = []
+        self.stopped = False
 
     def get_sender_id(self):
         return self.user
 
+    def get_group_id(self):
+        return self.group_id
+
+    def is_admin(self):
+        return self._admin
+
+    def stop_event(self):
+        self.stopped = True
+
     def plain_result(self, text):
         self.sent.append(text)
         return _Plain(text)
+
+    def chain_result(self, chain):
+        self.sent.append(chain)
+        return chain
 
     async def send(self, result):
         self.sent.append(getattr(result, "text", result))
@@ -958,6 +974,385 @@ def test_pica_pages_use_episode_order(tmp_path: Path):
     assert seen["ref"] == "7"
 
 
+def test_private_only_and_allowed_users(tmp_path: Path):
+    plugin = build_plugin(tmp_path)
+    # 默认 private_only=True：私聊允许、群聊拒绝
+    assert plugin._check_access(_FakeEvent(user="u1", group_id=None)) is None
+    assert "私聊" in (plugin._check_access(_FakeEvent(user="u1", group_id="g1")) or "")
+
+    # 用户白名单对私聊和群聊均生效
+    plugin.allowed_users = {"owner"}
+    assert plugin._check_access(_FakeEvent(user="owner", group_id=None)) is None
+    assert "权限" in (plugin._check_access(_FakeEvent(user="other", group_id=None)) or "")
+
+    # 关闭 private_only 后按 allowed_groups 校验
+    plugin.private_only = False
+    plugin.allowed_users = set()
+    plugin.allowed_groups = {"g1"}
+    assert plugin._check_access(_FakeEvent(user="u1", group_id="g1")) is None
+    assert "未授权" in (plugin._check_access(_FakeEvent(user="u1", group_id="g2")) or "")
+
+
+def test_commands_call_stop_event(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    plugin._start_task = lambda fn, *a: None  # 不真正发网络请求
+
+    async def run():
+        for cmd in ("/jm rand", "/jm s 关键词", "/jm r week", "/jm d 123", "/jm status", "/pica help"):
+            ev = _FakeEvent(user="u1", message=cmd)
+            gen = plugin.command_pica(ev) if cmd.startswith("/pica") else plugin.command_jm(ev)
+            out = [item async for item in gen]
+            assert ev.stopped, f"{cmd} 必须调用 stop_event()"
+            assert out, f"{cmd} 应返回反馈消息"
+
+    asyncio.run(run())
+
+
+def test_sent_albums_persists_pica_keys(tmp_path: Path):
+    plugin = build_plugin(tmp_path)
+    plugin._mark_album_sent("123456")
+    plugin._mark_album_sent("pica_abcdef0123456789abcdef01")
+    reloaded = build_plugin(tmp_path)
+    assert "123456" in reloaded._sent_albums
+    assert "pica_abcdef0123456789abcdef01" in reloaded._sent_albums
+
+
+def test_jm_option_dict_and_client_failover(tmp_path: Path):
+    import asyncio
+    import types as _types
+
+    plugin = plugin_module.JmComicPlugin(
+        context=None,
+        config={
+            "download_dir": str(tmp_path / "downloads"),
+            "jm_client_impl": "api",
+            "jm_fallback_client": True,
+            "jm_proxy": "http://192.168.1.2:7890",
+            "jm_timeout": 35,
+            "jm_retry_times": 6,
+            "jm_cookies": "AVS=abc123456; foo=bar",
+            "jm_domains": "a.example.com, b.example.com",
+        },
+    )
+    opt_dict = plugin._build_jm_option_dict()
+    client_cfg = opt_dict["client"]
+    assert client_cfg["impl"] == "api"
+    assert client_cfg["retry_times"] == 6
+    assert client_cfg["postman"]["meta_data"]["timeout"] == 35
+    assert client_cfg["postman"]["meta_data"]["proxies"] == {
+        "http": "http://192.168.1.2:7890",
+        "https": "http://192.168.1.2:7890",
+    }
+    assert client_cfg["postman"]["meta_data"]["cookies"] == {"AVS": "abc123456", "foo": "bar"}
+    assert client_cfg["domain"] == {"api": ["a.example.com", "b.example.com"]}
+
+    # 验证 api 失败时自动回退 html
+    tried = []
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        tried.append(impl_override)
+
+        class _Client:
+            def probe(self):
+                if impl_override == "api":
+                    raise plugin_module.RequestRetryAllFailException("api down")
+                return "ok-from-html"
+
+        return _types.SimpleNamespace(build_jm_client=lambda: _Client())
+
+    plugin._get_option = _fake_get_option
+    val, _opt, _cli, used_impl = asyncio.run(
+        plugin._call_jm_with_fallback("u1", "测试", lambda c, _o: c.probe(), timeout=10)
+    )
+    assert val == "ok-from-html"
+    assert used_impl == "html"
+    assert tried == ["api", "html"]
+
+
+def test_jm_rand_skips_broken_detail_and_does_not_mark_failed(tmp_path: Path):
+    import asyncio
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_fallback_client = False
+
+    class _FakeAlbum:
+        title = "正常本子"
+        author = "作者A"
+        likes = 100
+        tags = ["全彩"]
+
+        def __len__(self):
+            return 0
+
+        def __iter__(self):
+            return iter([])
+
+    class _Client:
+        @staticmethod
+        def day_ranking(page=1):
+            return _types.SimpleNamespace(content=[("1001", "坏本子"), ("1002", "好本子")])
+
+        @staticmethod
+        def get_album_detail(aid):
+            if aid == "1001":
+                raise plugin_module.MissingAlbumPhotoException("login required")
+            return _FakeAlbum()
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        return _types.SimpleNamespace(build_jm_client=lambda: _Client())
+
+    plugin._get_option = _fake_get_option
+    ev = _FakeEvent()
+    asyncio.run(plugin._do_rand(ev, "day", ""))
+    assert "1002" in plugin._sent_albums
+    assert "1001" not in plugin._sent_albums
+
+
+def test_render_pdf_skips_corrupted_images(tmp_path: Path):
+    plugin = build_plugin(tmp_path)
+    src = tmp_path / "imgs"
+    src.mkdir()
+    good = src / "1.jpg"
+    bad = src / "2.jpg"
+    Image.new("RGB", (30, 30), (10, 20, 30)).save(good)
+    bad.write_bytes(b"not-a-valid-image-html-error")
+    out = tmp_path / "out.pdf"
+    ok, err, skipped = plugin._render_pdf_detailed([good, bad], out, quality=80, max_size=0)
+    assert ok, err
+    assert skipped == 1
+    assert out.exists() and out.stat().st_size > 200
+
+
+def test_pica_spec_cache_keys_no_collision(tmp_path: Path):
+    plugin = build_plugin(tmp_path)
+    r_disjoint = plugin._parse_chapter_spec("1,5")
+    r_range = plugin._parse_chapter_spec("1-5")
+    t1 = plugin._pica_spec_token("1,5", r_disjoint)
+    t2 = plugin._pica_spec_token("1-5", r_range)
+    assert t1 != t2
+    p1, _ = plugin._pdf_output_path("u1", "pica_abc", plugin._full_range(r_disjoint), 85, 0, spec_override=t1)
+    p2, _ = plugin._pdf_output_path("u1", "pica_abc", plugin._full_range(r_range), 85, 0, spec_override=t2)
+    assert p1.name != p2.name
+
+
+def test_pica_search_keeps_trailing_digits_in_keyword(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    plugin.config["pica_token"] = "tok"
+    captured = []
+    plugin._start_task = lambda fn, *a: captured.append(a)
+
+    ev1 = _FakeEvent(user="u1", message="/pica s 崩坏3")
+    asyncio.run(plugin._accept_pica_entry(ev1))
+    assert captured[-1][1:] == ("崩坏3", 1), captured[-1]
+
+    ev2 = _FakeEvent(user="u1", message="/pica s 崩坏3 2")
+    asyncio.run(plugin._accept_pica_entry(ev2))
+    assert captured[-1][1:] == ("崩坏3", 2), captured[-1]
+
+
+def test_pica_and_jm_alias_on_detail_zip_eps(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    plugin.config["pica_token"] = "tok"
+    captured = []
+    plugin._start_task = lambda fn, *a: captured.append((fn.__name__, a))
+
+    user_key = plugin._safe_user_dir("u1")
+    plugin._remember_ids(user_key, "pica", ["abcdef0123456789abcdef01"])
+    asyncio.run(plugin._accept_pica_entry(_FakeEvent(user="u1", message="/pica d 1")))
+    assert captured[-1][0] == "_do_pica_detail" and captured[-1][1][1] == "abcdef0123456789abcdef01"
+    asyncio.run(plugin._accept_pica_entry(_FakeEvent(user="u1", message="/pica eps 1")))
+    assert captured[-1][0] == "_do_pica_episodes" and captured[-1][1][1] == "abcdef0123456789abcdef01"
+    asyncio.run(plugin._accept_pica_entry(_FakeEvent(user="u1", message="/pica z 1")))
+    assert captured[-1][0] == "_pica_download_task" and captured[-1][1][1] == "abcdef0123456789abcdef01"
+
+    plugin._remember_ids(user_key, "jm", ["422866"])
+    asyncio.run(plugin._accept_detail(_FakeEvent(user="u1", message="/jm d 1"), ["1"]))
+    assert captured[-1][0] == "_do_detail" and captured[-1][1][1] == "422866"
+
+
+def test_pica_channel_failover_and_image_retry(tmp_path: Path):
+    import asyncio
+    import json
+
+    from pica.client import PicaClient
+
+    class _FakeResp:
+        def __init__(self, status, body, headers=None):
+            self.status = status
+            self._body = body
+            self.headers = headers or {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def text(self):
+            return self._body if isinstance(self._body, str) else self._body.decode()
+
+        async def read(self):
+            return self._body if isinstance(self._body, bytes) else self._body.encode()
+
+    class _FakeSess:
+        closed = False
+
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.channels = []
+
+        def request(self, method, url, **kwargs):
+            self.channels.append(kwargs["headers"]["app-channel"])
+            return self.responses.pop(0)
+
+        def get(self, url, **kwargs):
+            return self.responses.pop(0)
+
+    client = PicaClient(token="tok", channel="2")
+    client._session = _FakeSess(
+        [
+            _FakeResp(502, "<html>Bad Gateway</html>"),
+            _FakeResp(200, json.dumps({"code": 200, "data": {"comics": []}})),
+        ]
+    )
+    data = asyncio.run(client.leaderboard())
+    assert data == {"comics": []}
+    assert client._session.channels == ["2", "3"]
+    assert client._active_channel == "3"
+
+    # 测试图片下载遇到 503 与 HTML 假 200 会重试，最终成功
+    client._session = _FakeSess(
+        [
+            _FakeResp(503, b"Service Unavailable"),
+            _FakeResp(200, b"<html>cloudflare error</html>", {"Content-Type": "text/html"}),
+            _FakeResp(200, b"\xff\xd8\xffreal-jpeg", {"Content-Type": "image/jpeg"}),
+        ]
+    )
+    img_dest = tmp_path / "img.jpg"
+    asyncio.run(client.download_image("https://s3.picacomic.com/static/1.jpg", img_dest))
+    assert img_dest.read_bytes() == b"\xff\xd8\xffreal-jpeg"
+
+
+def test_pica_single_image_failure_does_not_abort_comic(tmp_path: Path):
+    import asyncio
+    import threading
+
+    plugin = build_plugin(tmp_path)
+
+    class _FakeClient:
+        async def comic(self, comic_id):
+            return {"title": "容错本子", "epsCount": 1}
+
+        async def episodes(self, comic_id):
+            return [{"_id": "ep1", "title": "第一话", "order": 1}]
+
+        async def pages(self, comic_id, ep_id):
+            return [
+                {"media": {"fileServer": "https://x", "path": "1.jpg"}},
+                {"media": {"fileServer": "https://x", "path": "broken.jpg"}},
+            ]
+
+        def image_url(self, page):
+            return "https://x/static/" + page["media"]["path"]
+
+        async def download_image(self, url, dest):
+            if "broken" in url:
+                raise RuntimeError("404 broken image")
+            dest.write_bytes(b"ok-img")
+
+    async def _fake_send_file(event, path, caption):
+        return True
+
+    plugin._get_pica_client = lambda: _FakeClient()
+    plugin._send_file = _fake_send_file
+    ev = _FakeEvent()
+    job = {"cancel": threading.Event(), "stage": ""}
+    targets = asyncio.run(
+        plugin._pica_download_and_send(ev, "abc123", "all", None, True, 85, 0, job)
+    )
+    zips = [p for p in targets if str(p).endswith(".zip")]
+    assert zips and zips[0].exists()
+    assert any("1 张图片" in str(t) for t in ev.sent)
+
+
+def test_pica_send_failure_does_not_falsely_downgrade(tmp_path: Path):
+    import asyncio
+    import threading
+
+    plugin = build_plugin(tmp_path)
+    build_calls = []
+
+    class _FakeClient:
+        async def comic(self, comic_id):
+            return {"title": "小本子", "epsCount": 1}
+
+        async def episodes(self, comic_id):
+            return [{"_id": "ep1", "title": "第一话", "order": 1}]
+
+        async def pages(self, comic_id, ep_id):
+            return [{"media": {"fileServer": "https://x", "path": "1.jpg"}}]
+
+        def image_url(self, page):
+            return "https://x/static/" + page["media"]["path"]
+
+        async def download_image(self, url, dest):
+            Image.new("RGB", (20, 20), (1, 2, 3)).save(dest)
+
+    orig_build = plugin._build_pdf
+
+    async def _tracked_build(*a, **k):
+        build_calls.append(a)
+        return await orig_build(*a, **k)
+
+    async def _failing_send(event, path, caption):
+        return False  # 模拟 NapCat 路径错误而非文件超限
+
+    plugin._get_pica_client = lambda: _FakeClient()
+    plugin._build_pdf = _tracked_build
+    plugin._send_file = _failing_send
+    ev = _FakeEvent()
+    job = {"cancel": threading.Event(), "stage": ""}
+    asyncio.run(plugin._pica_download_and_send(ev, "abc123", "all", None, False, 85, 0, job))
+    assert len(build_calls) == 1, "未超限时发送失败不应误触发降清重压"
+
+
+def test_clean_non_admin_only_cleans_own_dir(tmp_path: Path):
+    import asyncio
+    import os
+    import time
+
+    plugin = build_plugin(tmp_path)
+    u1_old = plugin._user_base_dir("u1", create=True) / "111"
+    u2_old = plugin._user_base_dir("u2", create=True) / "222"
+    u1_old.mkdir()
+    u2_old.mkdir()
+    old = time.time() - 10 * 86400
+    os.utime(u1_old, (old, old))
+    os.utime(u2_old, (old, old))
+
+    asyncio.run(plugin._accept_clean(_FakeEvent(user="u1", admin=False), []))
+    assert not u1_old.exists()
+    assert u2_old.exists(), "非管理员不能清理其他用户的目录"
+
+    asyncio.run(plugin._accept_clean(_FakeEvent(user="u1", admin=True), []))
+    assert not u2_old.exists()
+
+
+def test_status_command(tmp_path: Path):
+    import asyncio
+
+    plugin = build_plugin(tmp_path)
+    res = asyncio.run(plugin._accept_status(_FakeEvent(user="u1"), []))
+    assert res and "v3.6.0" in res[0].text and "主=api" in res[0].text
+
+
 def main() -> int:
     import shutil
     import os
@@ -1006,6 +1401,20 @@ def main() -> int:
         test_pica_rand_with_keyword,
         test_alias_roundtrip,
         test_pica_pages_use_episode_order,
+        test_private_only_and_allowed_users,
+        test_commands_call_stop_event,
+        test_sent_albums_persists_pica_keys,
+        test_jm_option_dict_and_client_failover,
+        test_jm_rand_skips_broken_detail_and_does_not_mark_failed,
+        test_render_pdf_skips_corrupted_images,
+        test_pica_spec_cache_keys_no_collision,
+        test_pica_search_keeps_trailing_digits_in_keyword,
+        test_pica_and_jm_alias_on_detail_zip_eps,
+        test_pica_channel_failover_and_image_retry,
+        test_pica_single_image_failure_does_not_abort_comic,
+        test_pica_send_failure_does_not_falsely_downgrade,
+        test_clean_non_admin_only_cleans_own_dir,
+        test_status_command,
     ]
     for index, test in enumerate(tests):
         case_dir = base / f"{index:02d}_{test.__name__}"

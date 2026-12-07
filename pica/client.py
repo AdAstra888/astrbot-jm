@@ -53,6 +53,10 @@ def _safe_name(text: str, limit: int = 60) -> str:
 
 
 class PicaClient:
+    _CHANNELS = ("1", "2", "3")
+    _IMAGE_QUALITIES = ("original", "high", "medium", "low")
+    _RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
+
     def __init__(
         self,
         account: str = "",
@@ -64,6 +68,8 @@ class PicaClient:
         timeout: int = 40,
         api_base: str = "",
         allow_http_fallback: bool = False,
+        channel: str = APP_CHANNEL,
+        image_quality: str = "original",
     ):
         self.account = (account or "").strip()
         self.password = password or ""
@@ -74,11 +80,20 @@ class PicaClient:
         self.api_base = (api_base or API_BASE).strip().rstrip("/") + "/"
         # 默认不允许把 https 图片降级成 http：只在明确开启时才尝试
         self.allow_http_fallback = bool(allow_http_fallback)
+        ch = str(channel or APP_CHANNEL).strip()
+        self.channel = ch if ch in self._CHANNELS else APP_CHANNEL
+        self._active_channel = self.channel
+        quality = str(image_quality or "original").strip().lower()
+        self.image_quality = quality if quality in self._IMAGE_QUALITIES else "original"
         self.token = (token or "").strip()
         self._session: Optional[aiohttp.ClientSession] = None
         self._login_lock = asyncio.Lock()
         if not self.token:
             self._load_token()
+
+    def _channel_order(self) -> List[str]:
+        preferred = self._active_channel if self._active_channel in self._CHANNELS else self.channel
+        return [preferred] + [ch for ch in ("2", "3", "1") if ch != preferred]
 
     # ------------------------------------------------------------------
     # 会话与签名
@@ -96,12 +111,12 @@ class PicaClient:
             await self._session.close()
         self._session = None
 
-    def _headers(self, path: str, method: str) -> Dict[str, str]:
+    def _headers(self, path: str, method: str, channel: Optional[str] = None) -> Dict[str, str]:
         ts = str(int(time.time()))
         headers = {
             "api-key": API_KEY,
             "accept": "application/vnd.picacomic.com.v1+json",
-            "app-channel": APP_CHANNEL,
+            "app-channel": channel or self._active_channel,
             "nonce": API_NONCE,
             "app-version": APP_VERSION,
             "app-uuid": APP_UUID,
@@ -109,7 +124,7 @@ class PicaClient:
             "app-build-version": APP_BUILD,
             "Content-Type": "application/json; charset=UTF-8",
             "User-Agent": IMAGE_UA,
-            "image-quality": "original",
+            "image-quality": self.image_quality,
             "time": ts,
             "signature": _sign(path, ts, method),
         }
@@ -121,37 +136,61 @@ class PicaClient:
                        need_auth: bool = True, retry_auth: bool = True) -> Dict[str, Any]:
         if need_auth and not self.token:
             await self.ensure_token()
-        if need_auth and self.token:
-            await self.ensure_token()
-        headers = self._headers(path, method)
         session = await self._get_session()
         url = self.api_base + path
-        kwargs: Dict[str, Any] = {"headers": headers}
-        if json_body is not None:
-            kwargs["json"] = json_body
-        if self.proxy:
-            kwargs["proxy"] = self.proxy
+        channels = self._channel_order()
         last_error: Optional[Exception] = None
-        for attempt in range(2):
+        data: Optional[Dict[str, Any]] = None
+        status = 0
+
+        for attempt, channel in enumerate(channels):
+            headers = self._headers(path, method, channel=channel)
+            kwargs: Dict[str, Any] = {"headers": headers}
+            if json_body is not None:
+                kwargs["json"] = json_body
+            if self.proxy:
+                kwargs["proxy"] = self.proxy
             try:
                 async with session.request(method.upper(), url, **kwargs) as resp:
                     text = await resp.text()
                     status = resp.status
-                break
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                last_error = exc
-                if attempt == 0:
-                    await asyncio.sleep(1.0)
+                last_error = PicaError(f"网络请求失败: {exc}")
+                if attempt + 1 < len(channels):
+                    await asyncio.sleep(0.8 * (attempt + 1))
                     continue
-                raise PicaError(f"网络请求失败: {exc}") from exc
+                raise last_error from exc
+
+            if status in self._RETRYABLE_STATUSES:
+                last_error = PicaError(f"接口临时错误（HTTP {status}）", code=status)
+                if attempt + 1 < len(channels):
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
+                raise last_error
+
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                last_error = PicaError(f"接口返回非 JSON（HTTP {status}）: {text[:120]}")
+                if attempt + 1 < len(channels):
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
+                raise last_error from exc
+
+            if not isinstance(parsed, dict):
+                last_error = PicaError(f"接口返回结构异常（HTTP {status}）")
+                if attempt + 1 < len(channels):
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
+                raise last_error
+
+            data = parsed
+            self._active_channel = channel
+            break
         else:  # pragma: no cover
-            raise PicaError(f"网络请求失败: {last_error}")
+            raise last_error or PicaError("网络请求失败")
 
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise PicaError(f"接口返回非 JSON（HTTP {status}）: {text[:120]}") from exc
-
+        assert data is not None
         code = data.get("code")
         if code == 200:
             return data.get("data") or {}
@@ -319,6 +358,14 @@ class PicaClient:
             path = "/" + path
         return f"{server}/static{path}"
 
+    @staticmethod
+    def _looks_like_html_or_error(payload: bytes, content_type: str = "") -> bool:
+        ct = str(content_type or "").lower()
+        if "text/html" in ct or "application/json" in ct or "text/plain" in ct:
+            return True
+        head = payload[:64].lstrip().lower()
+        return head.startswith((b"<!doctype", b"<html", b"<?xml", b"{\"code\":"))
+
     async def download_image(self, url: str, dest: Path) -> Path:
         dest = Path(dest)
         if not url:
@@ -331,15 +378,31 @@ class PicaClient:
         if self.allow_http_fallback and url.startswith("https://"):
             candidates.append("http://" + url[len("https://"):])
         for candidate in candidates:
-            for attempt in range(2):
+            for attempt in range(3):
                 try:
                     async with session.get(candidate, headers=headers, proxy=self.proxy or None) as resp:
+                        if resp.status in self._RETRYABLE_STATUSES:
+                            last_error = PicaError(f"HTTP {resp.status}")
+                            if attempt < 2:
+                                await asyncio.sleep(0.6 * (attempt + 1))
+                                continue
+                            break
                         if resp.status != 200:
                             last_error = PicaError(f"HTTP {resp.status}")
                             break
+                        content_type = resp.headers.get("Content-Type", "")
                         payload = await resp.read()
                     if not payload:
                         last_error = PicaError("图片内容为空")
+                        if attempt < 2:
+                            await asyncio.sleep(0.6 * (attempt + 1))
+                            continue
+                        break
+                    if self._looks_like_html_or_error(payload, content_type):
+                        last_error = PicaError("图床返回错误页面而非图片")
+                        if attempt < 2:
+                            await asyncio.sleep(0.6 * (attempt + 1))
+                            continue
                         break
                     tmp = dest.with_name(dest.name + ".part")
                     tmp.write_bytes(payload)
@@ -347,5 +410,6 @@ class PicaClient:
                     return dest
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                     last_error = exc
-                    await asyncio.sleep(0.5)
+                    if attempt < 2:
+                        await asyncio.sleep(0.6 * (attempt + 1))
         raise PicaError(f"图片下载失败: {last_error}")

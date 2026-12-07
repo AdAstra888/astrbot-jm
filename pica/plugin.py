@@ -9,6 +9,7 @@ JmComicPlugin 提供，这里直接通过 self 调用。
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import re
 import threading
@@ -51,7 +52,6 @@ _PICA_SUBCOMMANDS = {
     "找": "search",
     "search": "search",
     "find": "search",
-    "搜": "search",
     "搜索": "search",
     "d": "detail",
     "信息": "detail",
@@ -146,6 +146,8 @@ class PicaMixin:
                 token_file=self._pica_token_file,
                 api_base=self._pica_str("pica_api_base"),
                 allow_http_fallback=self._pica_bool("pica_allow_http_fallback", False),
+                channel=self._pica_str("pica_channel") or "2",
+                image_quality=self._pica_str("pica_image_quality") or "original",
             )
             self.__dict__["_pica_client"] = client
         return client
@@ -180,8 +182,21 @@ class PicaMixin:
         return sub, tokens[1:]
 
     @staticmethod
-    def _pica_spec_token(spec: str) -> str:
-        token = re.sub(r"[^0-9A-Za-z_-]", "", str(spec or ""))[:64]
+    def _pica_spec_token(
+        spec: str, ranges: Optional[List[Tuple[int, int]]] = None
+    ) -> str:
+        """生成稳定的章节规格标识，确保 1,5 与 1-5 不会撞到同一个缓存键。"""
+        if ranges is not None:
+            parts = [
+                f"{start}" if start == end else f"{start}-{end}"
+                for start, end in ranges
+            ]
+            token = "_".join(parts)[:48]
+            return token or "all"
+        raw = str(spec or "").strip().lower()
+        if raw in ("", "all", "*", "全部"):
+            return "all"
+        token = re.sub(r"[^0-9A-Za-z_-]", "_", raw)[:48].strip("_")
         return token or "all"
 
     @staticmethod
@@ -289,7 +304,15 @@ class PicaMixin:
         user_key = self._safe_user_dir(user_id)
         album_id = f"pica_{comic_id}"
         range_tuple = self._full_range(ranges)
-        lock = self._get_album_lock(f"{user_key}:{album_id}")
+        spec_token = self._pica_spec_token(spec, ranges)
+        if not pack and self.pdf_cache_max > 0:
+            cache_key = self._pdf_key(
+                album_id, range_tuple, quality, max_size, spec_override=spec_token
+            )
+            lock_key = f"pdf-cache:{cache_key}"
+        else:
+            lock_key = f"{user_key}:{album_id}"
+        lock = self._get_album_lock(lock_key)
         job: Dict[str, Any] = {
             "album_id": album_id,
             "platform": "pica",
@@ -306,7 +329,12 @@ class PicaMixin:
                 return
             if not pack:
                 cached, cacheable = self._pdf_output_path(
-                    user_id, album_id, range_tuple, quality, max_size
+                    user_id,
+                    album_id,
+                    range_tuple,
+                    quality,
+                    max_size,
+                    spec_override=spec_token,
                 )
                 if cacheable and cached.exists() and cached.stat().st_size > 0:
                     await self._send_file(
@@ -329,6 +357,23 @@ class PicaMixin:
                     f"当前有 {self._running_downloads} 个任务在进行，已加入队列，请稍候…",
                 )
             async with lock:
+                if not pack:
+                    cached, cacheable = self._pdf_output_path(
+                        user_id,
+                        album_id,
+                        range_tuple,
+                        quality,
+                        max_size,
+                        spec_override=spec_token,
+                    )
+                    if cacheable and cached.exists() and cached.stat().st_size > 0:
+                        await self._send_file(
+                            event,
+                            cached,
+                            f"哔咔本子 {comic_id} 下载完成（缓存命中，质量={quality}）：",
+                        )
+                        self._mark_album_sent(album_id)
+                        return
                 async with self._get_sem():
                     if job["cancel"].is_set():
                         raise PicaCancelled()
@@ -389,6 +434,8 @@ class PicaMixin:
         user_id = event.get_sender_id()
         album_id = f"pica_{comic_id}"
         range_tuple = self._full_range(ranges)
+        spec_token = self._pica_spec_token(spec, ranges)
+        show_progress = bool(getattr(self, "progress_updates", True))
 
         job["stage"] = "获取详情"
         comic = await self._pica_call(client.comic, comic_id)
@@ -420,17 +467,19 @@ class PicaMixin:
         concurrency = max(1, min(8, self._pica_int("pica_concurrency", 4, 1)))
         interval = max(3, int(getattr(self, "progress_interval", 8)))
         failed_episodes: List[str] = []
+        failed_images = 0
 
         for position, (index, episode) in enumerate(selected, 1):
             if cancel_event.is_set():
                 raise PicaCancelled()
             ep_title = str(episode.get("title") or f"第{index}章")
             job["stage"] = f"章节 {index}"
-            await self._safe_send(
-                event,
-                f"开始下载第 {index} 章 {ep_title}（{position}/{len(selected)}）\n"
-                f"发送「/pica stop」可停止",
-            )
+            if show_progress:
+                await self._safe_send(
+                    event,
+                    f"开始下载第 {index} 章 {ep_title}（{position}/{len(selected)}）\n"
+                    f"发送「/pica stop」可停止",
+                )
             try:
                 # 接口要的是章节的 order（序号），不是 _id；传 _id 时部分本子会返回 --
                 episode_ref = str(episode.get("order") or index)
@@ -448,6 +497,7 @@ class PicaMixin:
             ep_dir = comic_dir / f"{index:03d}_{_safe_name(ep_title, 50)}"
             ep_dir.mkdir(parents=True, exist_ok=True)
             semaphore = asyncio.Semaphore(concurrency)
+            retry_queue: List[Tuple[int, str, Path]] = []
 
             async def fetch_one(page_index: int, page: Dict[str, Any], target_dir: Path = ep_dir):
                 if cancel_event.is_set():
@@ -464,15 +514,41 @@ class PicaMixin:
                 async with semaphore:
                     if cancel_event.is_set():
                         raise PicaCancelled()
-                    await client.download_image(url, dest)
+                    try:
+                        await client.download_image(url, dest)
+                    except PicaCancelled:
+                        raise
+                    except Exception as exc:
+                        logger.warning("哔咔第 %s 章第 %s 页首次下载失败: %s", index, page_index, exc)
+                        retry_queue.append((page_index, url, dest))
 
             await asyncio.gather(
                 *(fetch_one(page_index, page) for page_index, page in enumerate(pages, 1))
             )
-            dirs.append(ep_dir)
-            image_files.extend(await asyncio.to_thread(self._iter_image_files, ep_dir))
+
+            # 对并发期失败的单图做一次串行补采，降低图床限速导致的缺页
+            if retry_queue and not cancel_event.is_set():
+                await asyncio.sleep(1.0)
+                for page_index, url, dest in retry_queue:
+                    if cancel_event.is_set():
+                        raise PicaCancelled()
+                    try:
+                        await client.download_image(url, dest)
+                    except PicaCancelled:
+                        raise
+                    except Exception as exc:
+                        failed_images += 1
+                        logger.warning("哔咔第 %s 章第 %s 页补采仍失败，已跳过: %s", index, page_index, exc)
+
+            ep_images = await asyncio.to_thread(self._iter_image_files, ep_dir)
+            if ep_images:
+                dirs.append(ep_dir)
+                image_files.extend(ep_images)
+            else:
+                failed_episodes.append(f"{index}.{ep_title}（全部图片下载失败）")
+
             now = time.time()
-            if now - last_progress >= interval:
+            if show_progress and now - last_progress >= interval:
                 last_progress = now
                 await self._safe_send(
                     event, f"进度：第 {index} 章完成，已收集 {len(image_files)} 张图片"
@@ -486,19 +562,25 @@ class PicaMixin:
             await self._safe_send(
                 event, f"以下章节无法下载，已跳过：{preview}{tail}"
             )
+        if failed_images > 0:
+            await self._safe_send(
+                event, f"提示：共有 {failed_images} 张图片多次重试仍下载失败，已跳过继续打包"
+            )
 
         if not image_files:
             await self._safe_send(
                 event,
-                "没有下载到任何图片。常见原因：章节已下架/需要解锁，或该本子只有付费章节",
+                "没有下载到任何图片。常见原因：章节已下架/需要解锁，或图床暂时不可达",
             )
             return []
 
         user_dir = self._user_base_dir(user_id, create=True)
         cleanup_targets: List[Path] = []
+        album_cleanup = [comic_dir] if ranges is None else list(dirs)
+
         if pack:
             await self._safe_send(event, f"正在打包 ZIP（{len(image_files)} 张图片）…")
-            zip_path = self._zip_path(user_dir, album_id, range_tuple)
+            zip_path = self._zip_path(user_dir, album_id, range_tuple, spec_override=spec_token)
             count = await asyncio.to_thread(
                 self._write_zip, comic_dir.parent, dirs, zip_path
             )
@@ -512,46 +594,74 @@ class PicaMixin:
             if await self._send_file(event, zip_path, caption):
                 self._mark_album_sent(album_id)
                 cleanup_targets.append(zip_path)
-                cleanup_targets.extend(dirs)
+                cleanup_targets.extend(album_cleanup)
             return cleanup_targets
 
         used_quality = quality
+        used_size = max_size
         await self._safe_send(
             event, f"正在生成 PDF（{len(image_files)} 张图片，质量={used_quality}）…"
         )
         pdf_path = await self._build_pdf(
-            user_id, album_id, range_tuple, used_quality, max_size, image_files
+            user_id,
+            album_id,
+            range_tuple,
+            used_quality,
+            used_size,
+            image_files,
+            spec_override=spec_token,
         )
         if pdf_path is None:
             await self._safe_send(event, "PDF 生成失败")
             return []
-        caption = f"哔咔《{title}》（{self._chapter_spec_label(spec)}）："
-        sent = await self._send_file(event, pdf_path, caption)
-        if not sent and used_quality > 40:
-            used_quality = max(40, used_quality - 30)
-            retry_size = max_size or 1600
-            max_size = retry_size  # 让缓存键与降级后实际参数一致
-            await self._safe_send(
-                event, f"文件过大，自动降低清晰度到 {used_quality} 后重试…"
-            )
-            pdf_path = await self._build_pdf(
-                user_id, album_id, range_tuple, used_quality, retry_size, image_files
-            )
-            if pdf_path is not None:
-                sent = await self._send_file(
+
+        # 发送前检查文件大小，只在真正超限时降质重试，避免把网络/路径报错误当成文件过大
+        if self._over_limit(pdf_path):
+            fallback_quality = max(40, quality - 30)
+            fallback_size = max_size or 1600
+            if (fallback_quality, fallback_size) != (quality, max_size):
+                await self._safe_send(
                     event,
-                    pdf_path,
-                    f"哔咔《{title}》（{self._chapter_spec_label(spec)}，"
-                    f"质量={used_quality}，已自动降级）：",
+                    f"PDF 超过 {self.max_file_size_mb} MB，自动降低清晰度到 {fallback_quality} 后重试…",
                 )
+                try:
+                    alt_path = await self._build_pdf(
+                        user_id,
+                        album_id,
+                        range_tuple,
+                        fallback_quality,
+                        fallback_size,
+                        image_files,
+                        spec_override=spec_token,
+                    )
+                except Exception as exc:
+                    logger.warning("哔咔降级生成 PDF 失败: %s", exc)
+                    alt_path = None
+                if alt_path is not None and not self._over_limit(alt_path):
+                    pdf_path = alt_path
+                    used_quality, used_size = fallback_quality, fallback_size
+
+        skipped_note = (
+            f"，跳过 {getattr(self, '_last_render_skipped', 0)} 张损坏图片"
+            if getattr(self, "_last_render_skipped", 0) > 0
+            else ""
+        )
+        downgrade_note = f"，质量={used_quality}，已自动降级" if used_quality != quality else ""
+        caption = f"哔咔《{title}》（{self._chapter_spec_label(spec)}{downgrade_note}{skipped_note}）："
+        sent = await self._send_file(event, pdf_path, caption)
         if sent:
             self._mark_album_sent(album_id)
             cacheable = self._pdf_output_path(
-                user_id, album_id, range_tuple, used_quality, max_size
+                user_id,
+                album_id,
+                range_tuple,
+                used_quality,
+                used_size,
+                spec_override=spec_token,
             )[1]
             if not cacheable:
                 cleanup_targets.append(pdf_path)
-            cleanup_targets.extend(dirs)
+            cleanup_targets.extend(album_cleanup)
         return cleanup_targets
 
     # ------------------------------------------------------------------
@@ -630,24 +740,42 @@ class PicaMixin:
         lines.append("直接回「/pica 序号」下载，例如 /pica 3")
         await self._safe_send(event, "\n".join(lines))
 
-    async def _do_pica_detail(self, event: AstrMessageEvent, comic_id: str):
+    async def _do_pica_detail(
+        self,
+        event: AstrMessageEvent,
+        comic_id: str,
+        *,
+        header: Optional[str] = None,
+        prefetched: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         client = self._get_pica_client()
         if client is None:
-            return await self._safe_send(event, "哔咔支持未启用")
-        try:
-            comic = await self._pica_call(client.comic, comic_id)
-        except Exception as exc:
-            return await self._safe_send(event, f"获取哔咔详情失败: {exc}")
+            await self._safe_send(event, "哔咔支持未启用")
+            return False
+        if prefetched is not None:
+            comic = prefetched
+        else:
+            try:
+                comic = await self._pica_call(client.comic, comic_id)
+            except Exception as exc:
+                await self._safe_send(event, f"获取哔咔详情失败: {exc}")
+                return False
         if not comic:
-            return await self._safe_send(event, f"没有找到哔咔本子 {comic_id}")
-        lines = [
-            f"哔咔《{comic.get('title')}》",
-            f"ID: {comic_id}",
-            f"作者: {comic.get('author') or '未知'}",
-            f"章节: {comic.get('epsCount', '?')}  页数: {comic.get('pagesCount', '?')}",
-            f"喜欢: {comic.get('likesCount', '?')}  观看: {comic.get('viewsCount', '?')}",
-            f"分类: {self._pica_categories(comic) or '未分类'}",
-        ]
+            await self._safe_send(event, f"没有找到哔咔本子 {comic_id}")
+            return False
+        lines: List[str] = []
+        if header:
+            lines.append(header)
+        lines.extend(
+            [
+                f"哔咔《{comic.get('title')}》",
+                f"ID: {comic_id}",
+                f"作者: {comic.get('author') or '未知'}",
+                f"章节: {comic.get('epsCount', '?')}  页数: {comic.get('pagesCount', '?')}",
+                f"喜欢: {comic.get('likesCount', '?')}  观看: {comic.get('viewsCount', '?')}",
+                f"分类: {self._pica_categories(comic) or '未分类'}",
+            ]
+        )
         tags = [str(tag).strip() for tag in (comic.get("tags") or []) if str(tag).strip()]
         if tags:
             lines.append("标签: " + "、".join(tags[:12]))
@@ -656,6 +784,7 @@ class PicaMixin:
         lines.append(f"下载: /pica {comic_id}    仅打包: /pica z {comic_id}")
         await self._safe_send(event, "\n".join(lines))
         await self._send_pica_cover(event, client, comic_id, comic)
+        return True
 
     async def _send_pica_cover(self, event, client, comic_id: str, comic: Dict[str, Any]):
         url = client.thumb_url(comic)
@@ -671,6 +800,11 @@ class PicaMixin:
         except Exception as exc:  # 封面只是锦上添花，失败不影响主流程
             logger.warning("哔咔封面下载失败 %s: %s", comic_id, exc)
             return
+        if os.name != "nt" and target.exists():
+            try:
+                target.chmod(0o644)
+            except OSError:
+                pass
         try:
             await event.send(event.chain_result([MsgImage.fromFileSystem(str(target)), MsgPlain("")]))
         except Exception as exc:  # pragma: no cover
@@ -771,15 +905,33 @@ class PicaMixin:
             return await self._safe_send(
                 event, "哔咔这批都推荐过了，换个关键词或明天再看吧"
             )
-        pick = random.choice(candidates)
-        self._remember_ids(self._safe_user_dir(event.get_sender_id()), "pica", [str(pick["_id"])])
+        random.shuffle(candidates)
+        max_probes = min(5, len(candidates))
+        last_err: Optional[Exception] = None
+        for pick in candidates[:max_probes]:
+            cid = str(pick["_id"])
+            try:
+                comic = await self._pica_call(client.comic, cid, timeout=45)
+            except Exception as exc:
+                last_err = exc
+                logger.warning("哔咔随机候选 %s 拉取详情失败，自动跳过: %s", cid, exc)
+                continue
+            if not comic:
+                continue
+            self._remember_ids(self._safe_user_dir(event.get_sender_id()), "pica", [cid])
+            header = (
+                f"哔咔随机推荐：《{comic.get('title') or pick.get('title')}》 {cid}\n"
+                f"直接回「/pica 1」下载这本\n"
+                f"──────────"
+            )
+            ok = await self._do_pica_detail(event, cid, header=header, prefetched=comic)
+            if ok is not False:
+                self._mark_album_sent(f"pica_{cid}")
+            return
         await self._safe_send(
             event,
-            f"哔咔随机推荐：《{pick.get('title')}》 {pick.get('_id')}，详情如下\n"
-            f"直接回「/pica 1」下载这本",
+            f"连续尝试了 {max_probes} 本哔咔候选都无法获取详情（最后错误：{last_err or '空响应'}），请稍后重试",
         )
-        await self._do_pica_detail(event, str(pick["_id"]))
-        self._mark_album_sent(f"pica_{pick['_id']}")
 
     async def _do_pica_login(self, event: AstrMessageEvent):
         if not self._pica_configured():
@@ -806,12 +958,15 @@ class PicaMixin:
     # ------------------------------------------------------------------
     async def _accept_pica_entry(self, event: AstrMessageEvent) -> List[Any]:
         sub, args = self._split_pica_subcommand(event.message_str)
+        user_key = self._safe_user_dir(event.get_sender_id())
         if sub == "search" and args and args[0].isdigit():
-            alias = self._resolve_alias(
-                self._safe_user_dir(event.get_sender_id()), "pica", args[0]
-            )
+            alias = self._resolve_alias(user_key, "pica", args[0])
             if alias:
                 sub, args = "download", [alias] + args[1:]
+        elif sub in ("download", "zip", "detail", "eps") and args and args[0].isdigit():
+            alias = self._resolve_alias(user_key, "pica", args[0])
+            if alias:
+                args = [alias] + args[1:]
         if sub == "help":
             return [event.plain_result(self._pica_help_text())]
         if not self._pica_configured():
@@ -832,22 +987,25 @@ class PicaMixin:
         if sub == "search":
             keyword = " ".join(args).strip()
             page = 1
-            match = re.search(r"(\d+)\s*$", keyword)
+            # 只有末尾带空格分隔的纯数字才识别为页码，避免“崩坏3”被错拆成“崩坏 第3页”
+            match = re.search(r"\s+(\d+)\s*$", keyword)
             if match:
-                page = max(1, int(match.group(1)))
-                keyword = keyword[: match.start()].strip()
+                candidate_page = int(match.group(1))
+                if 1 <= candidate_page <= 100:
+                    page = candidate_page
+                    keyword = keyword[: match.start()].strip()
             if not keyword:
                 return [event.plain_result("用法：/pica s 关键词 [页码]")]
             self._start_task(self._do_pica_search, event, keyword, page)
             return [event.plain_result(f"正在搜索哔咔「{keyword}」…")]
         if sub == "detail":
             if not args:
-                return [event.plain_result("用法：/pica d <本子ID>")]
+                return [event.plain_result("用法：/pica d <本子ID或序号>")]
             self._start_task(self._do_pica_detail, event, args[0])
             return [event.plain_result("正在获取哔咔详情…")]
         if sub == "eps":
             if not args:
-                return [event.plain_result("用法：/pica eps <本子ID> [页码]")]
+                return [event.plain_result("用法：/pica eps <本子ID或序号> [页码]")]
             page = int(args[1]) if len(args) > 1 and args[1].isdigit() else 1
             self._start_task(self._do_pica_episodes, event, args[0], page)
             return [event.plain_result("正在获取章节列表…")]
@@ -946,8 +1104,8 @@ class PicaMixin:
             "/pica login           检查登录状态\n"
             "/pica help            这条说明\n"
             "\n"
-            "不想记 ID：搜完/看完榜单后直接回「/pica 序号」，\n"
-            "比如列表里第 3 本，就发 /pica 3（序号 30 分钟内有效）。\n"
+            "不想记 ID：搜完/看完榜单后直接回「/pica 序号」下载，\n"
+            "也支持 /pica z 序号、/pica d 序号、/pica eps 序号（序号 30 分钟内有效）。\n"
             "\n"
             "中文子命令也认：下载、搜索、排行、详情、章节、收藏、随机、停止、清理、登录、帮助。\n"
             "JM 的命令仍然用 /jm，互不影响。\n"

@@ -3,18 +3,26 @@
 [![AGPL-3.0 License](https://img.shields.io/github/license/suiseikat/astrbot_plugin_jmcomics)](LICENSE)
 [![Python Version](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-为 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 提供 JMComic 搜索、排行榜、详情查询、漫画下载以及 PDF/ZIP 文件发送功能，默认按「个人 / 小群自用」调优。
+为 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 提供 JMComic 与哔咔（PicACG）搜索、排行榜、详情查询、漫画下载以及 PDF/ZIP 文件发送功能，**定位于个人私聊自用**，核心围绕**获取资源的稳定性**设计：
+
+- 默认仅私聊可用（`private_only: true`），支持用户白名单（`allowed_users`），避免群聊误触发或外泄；
+- JM 默认启用移动端 `api` 客户端，支持 WebUI 直接配置代理/重试/超时/域名/Cookie，并在失败时自动在 `api ⇄ html` 间切换重试；
+- 哔咔支持分流通道配置（1/2/3）与故障自动轮换、单图失败自动补采、坏图/失效章节容错跳过；
+- `/jm rand` 与 `/pica rand` 支持多候选预校验，遇到失效或仅登录可见的本子自动跳过换下一本；
+- PDF 渲染支持损坏/截断图片自动跳过与无损模式异常回退重编码，不因单张坏图毁掉整本。
+
 ps:这些都是ai写的，用dsh和codex轮流拷打完成的，有什么事不关我的事，我直接就是一个甩锅，hh
 ## 功能
 
 - `/jm <本子号>`：下载整本或指定章节，转换为 PDF 后发送。
-- `/jm rand [week|month|day] [关键词]`：随机推荐一本，自动跳过已经发过的本子。
+- `/jm rand [week|month|day] [关键词]`：随机推荐一本，自动跳过已发过与失效/需登录的本子。
 - `/jm z <本子号>`：下载整本或指定章节，打包为 ZIP 后发送。
 - `/jm s <关键词>`：按关键词搜索，关键词可以带空格。
 - `/jm r [week|day|month]`：查看月榜、周榜或日榜。
-- `/jm d <本子号>`：直接发送本子文字详情和封面。
+- `/jm d <本子号>`：直接发送本子文字详情和封面（也支持列表序号）。
+- `/jm status`：查看当前线路、代理、缓存、磁盘剩余空间与任务状态。
 - `/jm stop`：停止当前用户正在进行的下载。
-- `/jm clean`：立即清理过期文件。
+- `/jm clean`：立即清理过期文件（非管理员仅清理自己的目录）。
 - 下载过程按章节/页数推送进度，进度频率可配置，也可关闭。
 - 下载内容按发送者分目录保存，清理任务只作用于该用户目录。
 - 相同本子和参数的 PDF 会被缓存，跨用户复用，重复请求不再重新下载。
@@ -42,13 +50,16 @@ ps:这些都是ai写的，用dsh和codex轮流拷打完成的，有什么事不�
 
 ### 用序号下载（不用记 ID）
 
-搜索结果、排行榜、随机推荐、收藏夹的列表都带序号。看完列表直接回一个数字即可，序号 30 分钟内有效：
+搜索结果、排行榜、随机推荐、收藏夹的列表都带序号。看完列表直接回一个数字即可，序号 30 分钟内有效，下载、打包、看详情、看章节均支持序号：
 
 ```text
 /jm 全彩          → 列表 1..10
 /jm 3             → 下载第 3 本
+/jm d 3           → 看第 3 本详情与封面
 /pica r week      → 榜单 1..10
 /pica 2           → 下载第 2 本
+/pica z 2         → 第 2 本打包 ZIP
+/pica d 2         → 看第 2 本详情
 /pica 2 1-5       → 第 2 本只下 1~5 章
 ```
 
@@ -170,6 +181,18 @@ pip install -r astrbot_plugin_jmcomics/requirements.txt
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
+| `private_only` | bool | `true` | 是否仅限私聊使用（默认开启，群聊不响应）。 |
+| `allowed_users` | string | 空 | 允许使用插件的用户 ID（逗号或空格分隔）；私聊自用建议填自己的账号 ID，留空不限制。 |
+| `allowed_groups` | string | 空 | 仅在关闭 `private_only` 后的群聊中生效；留空允许所有群聊。 |
+| `jm_client_impl` | string | `api` | JM 主客户端模式：`api`（移动端，推荐，避开网页端登录和地区限制）或 `html`（网页端）。 |
+| `jm_fallback_client` | bool | `true` | JM 主线路失败时自动切换到另一线路（`api ⇄ html`）重试。 |
+| `jm_proxy` | string | 空 | JM 请求代理（如 `http://127.0.0.1:7890` 或 `system`）；Docker 内请填宿主机局域网 IP 或代理容器地址。 |
+| `jm_timeout` | int | `20` | JM 单次网络请求超时时间（秒，5~120）。 |
+| `jm_retry_times` | int | `5` | JM 底层网络与备用域名重试次数（1~10）。 |
+| `jm_domains` | string | 空 | 自定义 JM 域名列表（逗号或空格分隔），留空使用自动域名发现。 |
+| `jm_cookies` | string | 空 | JM 网页端 Cookie（可选，如 `AVS=xxx` 或直接填 AVS 值）。 |
+| `option_file` | string | 空 | 自定义 jmcomic YAML 配置路径（高级用法）；留空则使用上方 WebUI 配置。 |
+| `enable_jm_log` | bool | `false` | 是否显示 jmcomic 调试日志。 |
 | `download_dir` | string | `./data/jm_downloads` | 下载根目录；相对路径以 AstrBot 工作目录为基准。缓存也放在这里。 |
 | `cleanup_mode` | string | `count` | `count` 按数量保留；`after_send` 在发送完成后延迟删除。 |
 | `max_albums` | int | `10` | `count` 模式下每个用户保留的本子、PDF 和 ZIP 数量；`0` 表示不限制。 |
@@ -177,24 +200,23 @@ pip install -r astrbot_plugin_jmcomics/requirements.txt
 | `cover_keep_days` | int | `7` | 封面保留天数；`0` 表示永久保留。 |
 | `auto_cleanup_days` | int | `0` | 定时清理：后台每小时删除超过 N 天未使用的本子目录、ZIP 和 PDF；`0` 表示关闭。与 `cleanup_mode` 互不影响。 |
 | `default_pdf_quality` | int | `85` | 默认 PDF 图片质量，范围 1-100。 |
-| `progress_updates` | bool | `true` | 是否在下载过程中推送进度消息。 |
+| `progress_updates` | bool | `true` | 是否在下载过程中推送进度消息（JM 与哔咔均生效）。 |
 | `progress_interval` | int | `8` | 两条进度消息的最小间隔（秒），建议 8-15。 |
-| `max_concurrent` | int | `1` | 全局同时下载数上限；个人/小群建议保持 1。 |
-| `cooldown_seconds` | int | `30` | 同一用户两次下载命令的最短间隔；`0` 表示不限制。 |
+| `max_concurrent` | int | `1` | 全局同时下载数上限；私聊自用建议保持 1。 |
+| `cooldown_seconds` | int | `15` | 同一用户两次下载命令的最短间隔；`0` 表示不限制。 |
 | `max_file_size_mb` | int | `90` | 发送文件大小上限；超限自动降清晰度重试，`0` 表示不检查。 |
 | `pdf_cache_max` | int | `30` | 全局 PDF 缓存数量，按最近使用淘汰；`0` 表示不缓存。 |
 | `min_free_disk_mb` | int | `200` | 下载前要求的最小剩余磁盘空间；`0` 表示不检查。 |
-| `allowed_groups` | string | 空 | 允许使用的群号，逗号或空格分隔；留空不限制，私聊始终可用。 |
-| `enable_jm_log` | bool | `false` | 是否显示 jmcomic 调试日志。 |
-| `option_file` | string | 空 | 自定义 jmcomic YAML 配置路径；不存在时回退到内置默认配置。 |
 | `pica_account` | string | 空 | 哔咔账号（邮箱或用户名），留空则 `/pica` 不可用。 |
 | `pica_password` | string | 空 | 哔咔密码，登录成功后会缓存 token。 |
 | `pica_token` | string | 空 | 可选，手动指定 token 可跳过登录。 |
+| `pica_channel` | string | `2` | 哔咔默认分流通道（`1` / `2` / `3`），遇到超时或 5xx 时自动轮换其他通道重试。 |
+| `pica_image_quality` | string | `original` | 哔咔图片清晰度（`original` / `high` / `medium` / `low`）。 |
 | `pica_api_base` | string | 官方地址 | 哔咔接口地址；用分流 App 时改成它实际请求的域名。 |
 | `pica_allow_http_fallback` | bool | `false` | 图片下载是否允许从 HTTPS 降级到 HTTP；只有镜像站强制 HTTP 时才开。 |
 | `pica_proxy` | string | 空 | 哔咔请求代理，例如 `http://127.0.0.1:7890`。 |
 | `pica_verify_ssl` | bool | `true` | 图床证书异常时可关闭。 |
-| `pica_concurrency` | int | `4` | 单章图片并发数，1~8。 |
+| `pica_concurrency` | int | `4` | 单章图片并发数，1~8；稳定性优先建议 3~4。 |
 
 修改配置后请重启或重新加载插件。
 
@@ -266,7 +288,13 @@ docker run -d \
 
 ### 群聊里不响应
 
-检查 `allowed_groups` 是否填写了当前群号；留空表示不限制。私聊不受该配置影响。
+插件默认开启 `private_only: true`（仅限私聊）。如果确需在群聊使用，请先关闭 `private_only`，再按需配置 `allowed_groups`；若配置了 `allowed_users`，则只有白名单内的用户可用。
+
+### 提示本子不存在或频繁超时
+
+1. 先发 `/jm status` 确认当前线路与代理配置；
+2. 保持 `jm_client_impl: api` 且 `jm_fallback_client: true`；
+3. Docker 环境如在国内，请配置 `jm_proxy` / `pica_proxy`（注意填宿主机局域网 IP 或代理容器地址，不要填 `127.0.0.1`），并可开启 `enable_jm_log` 查看底层请求详情。
 
 ## 文件结构
 

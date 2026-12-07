@@ -1,4 +1,84 @@
 {
+  "private_only": {
+    "description": "是否仅限私聊使用（推荐开启，贴合私聊定位）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后群聊中的 /jm 与 /pica 命令会被拒绝，避免在群里误触发或外泄；如需群聊使用请关闭此项并配置 allowed_groups"
+  },
+  "allowed_users": {
+    "description": "允许使用插件的用户 ID（多个用逗号或空格分隔；留空表示不限制）",
+    "type": "string",
+    "default": "",
+    "hint": "私聊自用时建议填上自己的 QQ 号/用户 ID，防止陌生人私聊刷下载；群聊和私聊均受此白名单约束"
+  },
+  "allowed_groups": {
+    "description": "允许使用插件的群号，多个用逗号或空格分隔；仅在关闭 private_only 时生效",
+    "type": "string",
+    "default": "",
+    "hint": "仅在 private_only 关闭后的群聊中生效；留空表示允许所有群聊"
+  },
+  "jm_client_impl": {
+    "description": "JM 请求客户端模式：api（移动端，推荐）或 html（网页端）",
+    "type": "string",
+    "default": "api",
+    "options": [
+      "api",
+      "html"
+    ],
+    "hint": "api 为移动端接口，能避开网页端大部分 IP 地区限制和“仅登录可见”报错；若填写了自定义 option_file 则以 option_file 为主"
+  },
+  "jm_fallback_client": {
+    "description": "JM 主客户端失败时是否自动切换备用客户端（api ⇄ html）重试",
+    "type": "bool",
+    "default": true,
+    "hint": "强烈建议开启：当某一线路遇到域名失效、超时或仅登录可见时，自动切另一线路兜底"
+  },
+  "jm_proxy": {
+    "description": "JM 请求使用的代理（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "例如 http://127.0.0.1:7890、127.0.0.1:7890 或 system；Docker 内请填宿主机局域网 IP 或代理容器地址；留空直连"
+  },
+  "jm_timeout": {
+    "description": "JM 单次网络请求超时时间（秒）",
+    "type": "int",
+    "default": 20,
+    "min": 5,
+    "max": 120,
+    "hint": "网络波动较大时可适当调大到 25~40"
+  },
+  "jm_retry_times": {
+    "description": "JM 底层网络与备用域名自动重试次数",
+    "type": "int",
+    "default": 5,
+    "min": 1,
+    "max": 10,
+    "hint": "遇到超时或坏域名时 jmcomic 会按此次数切换域名重试"
+  },
+  "jm_domains": {
+    "description": "自定义 JM 域名列表（可选，多个用逗号或空格分隔）",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用 jmcomic 自动发现的内置域名；仅当默认域名全部不可用时手动补充"
+  },
+  "jm_cookies": {
+    "description": "JM 网页端 Cookie（可选，用于访问仅登录可见本子）",
+    "type": "string",
+    "default": "",
+    "hint": "可填完整 Cookie 串（如 AVS=xxx; ...）或直接填 AVS 值；一般配合 html 客户端使用"
+  },
+  "option_file": {
+    "description": "自定义 jmcomic 选项配置文件路径（可选，高级用法，留空则使用上方 WebUI 配置）",
+    "type": "string",
+    "default": "",
+    "hint": "可通过 YAML 精细控制代理、线程数和目录规则；不存在时会自动回退到内置配置"
+  },
+  "enable_jm_log": {
+    "description": "是否显示 jmcomic 库的内部调试日志",
+    "type": "bool",
+    "default": false,
+    "hint": "排查 JM 域名或下载问题时可以开启"
+  },
   "download_dir": {
     "description": "下载根目录，所有下载的文件和缓存都保存在此目录下（支持绝对路径或相对 AstrBot 工作目录的路径）",
     "type": "string",
@@ -48,12 +128,12 @@
     "type": "int",
     "default": 1,
     "min": 1,
-    "hint": "个人/小群使用建议保持 1，避免占满带宽和磁盘 IO"
+    "hint": "个人私聊使用建议保持 1，避免占满带宽和磁盘 IO"
   },
   "cooldown_seconds": {
     "description": "同一用户两次下载之间的最短间隔（秒）",
     "type": "int",
-    "default": 30,
+    "default": 15,
     "min": 0,
     "hint": "只限制下载命令，搜索/详情/排行榜不受影响；0 表示不限制"
   },
@@ -77,17 +157,11 @@
     "default": 200,
     "min": 0
   },
-  "allowed_groups": {
-    "description": "允许使用插件的群号，多个用逗号或空格分隔；留空表示不限制（私聊始终可用）",
-    "type": "string",
-    "default": "",
-    "hint": "仅在群聊中生效。小群自用时建议填上自己的群号，防止被拉进陌生群后滥用"
-  },
   "progress_updates": {
-    "description": "下载过程中是否推送进度消息",
+    "description": "下载过程中是否推送进度消息（JM 与哔咔均生效）",
     "type": "bool",
     "default": true,
-    "hint": "关闭后只在开始和结束时各发一条消息，减少群聊刷屏"
+    "hint": "关闭后只在开始和结束时各发一条消息"
   },
   "progress_interval": {
     "description": "进度消息的最小发送间隔（秒）",
@@ -102,18 +176,6 @@
     "default": 0,
     "min": 0,
     "hint": "开启后每小时检查一次，超过天数的本子目录、ZIP 和用户目录下的 PDF 会被删除；共用的 PDF 缓存和封面不受影响"
-  },
-  "enable_jm_log": {
-    "description": "是否显示 jmcomic 库的内部调试日志",
-    "type": "bool",
-    "default": false,
-    "hint": "排查下载问题时可以开启"
-  },
-  "option_file": {
-    "description": "自定义 jmcomic 选项配置文件路径（留空则使用内置默认配置）",
-    "type": "string",
-    "default": "",
-    "hint": "可通过 YAML 配置代理、线程数和目录规则等行为；不存在时会自动回退为内置默认配置"
   },
   "pica_account": {
     "description": "哔咔（PicACG）账号（邮箱或用户名）",
@@ -132,6 +194,29 @@
     "type": "string",
     "default": "",
     "hint": "一般留空；账号密码登录失败时可从浏览器抓一个 token 填这里"
+  },
+  "pica_channel": {
+    "description": "哔咔默认分流通道（1 / 2 / 3）",
+    "type": "string",
+    "default": "2",
+    "options": [
+      "1",
+      "2",
+      "3"
+    ],
+    "hint": "接口超时、5xx 或返回异常时会自动轮换到其他可用分流通道重试"
+  },
+  "pica_image_quality": {
+    "description": "哔咔请求的图片清晰度",
+    "type": "string",
+    "default": "original",
+    "options": [
+      "original",
+      "high",
+      "medium",
+      "low"
+    ],
+    "hint": "网络较慢或图床易超时时可适当降为 high 或 medium 提升下载成功率"
   },
   "pica_api_base": {
     "description": "哔咔接口地址（一般不用改）",
@@ -161,6 +246,8 @@
     "description": "哔咔单章图片同时下载数量",
     "type": "int",
     "default": 4,
-    "hint": "1~8，越大越快但越容易被限速"
+    "min": 1,
+    "max": 8,
+    "hint": "1~8，越大越快但越容易被限速；稳定性优先建议 3~4"
   }
 }

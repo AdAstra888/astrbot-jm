@@ -2,7 +2,18 @@
 # -*- coding: utf-8 -*-
 
 """
-JMComic & PicACG 下载插件 - 3.5.2
+JMComic & PicACG 下载插件 - 3.6.0
+
+3.6.0 主要变更（私聊定位 + 获取资源稳定性全面加固）：
+- 私聊优先访问控制：新增 private_only（默认开启，仅限私聊）与 allowed_users 白名单
+- JM WebUI 直配与自动容错：默认使用移动端 api 客户端，新增 jm_client_impl / jm_fallback_client / jm_proxy / jm_timeout / jm_retry_times / jm_domains / jm_cookies
+- JM 请求与下载支持 api ⇄ html 自动故障切换，详情与封面下载补齐超时保护
+- /jm rand 与 /pica rand 改为多候选预校验：遇到失效/仅登录可见本子自动跳过换下一本，不再把失败本子误标为已发送
+- 哔咔支持分流通道配置（1/2/3）与故障自动轮换、清晰度配置、单图失败自动补采与坏图跳过
+- PDF 渲染支持坏图/截断图容错跳过与无损模式异常自动回退重编码
+- 修复 /jm 查询类命令未调用 event.stop_event() 导致透传给 AI 闲聊的问题
+- 修复哔咔 sent_albums.json 重启丢记录、非连续章节缓存键撞号、关键词末尾数字误当页码、跨用户 PDF 缓存锁、误降级重试等 Bug
+- 打通 /jm d、/pica z/d/eps 的临时序号快捷方式，新增 /jm status 运行状态诊断命令
 
 3.5.0 主要变更（新增哔咔漫画）：
 - 新增 /pica 命令族（下载 / 章节 / 搜索 / 详情 / 排行榜 / 随机 / 收藏 / 停止）
@@ -96,17 +107,19 @@ except ImportError as exc:  # pragma: no cover - 依赖缺失时给出明确提�
 try:
     import img2pdf
     from PIL import Image as PILImage
-    from PIL import ImageOps
+    from PIL import ImageFile, ImageOps
 
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
     PDF_AVAILABLE = True
 except ImportError:  # pragma: no cover
     img2pdf = None
     PILImage = None
+    ImageFile = None
     ImageOps = None
     PDF_AVAILABLE = False
     logger.error("PDF 库未安装，请执行: pip install img2pdf Pillow")
 
-VERSION = "3.5.2"
+VERSION = "3.6.0"
 BASE_DIR = Path(__file__).resolve().parent
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
@@ -231,21 +244,37 @@ class JmComicPlugin(PicaMixin, Star):
         self.after_send_delay = self._config_int("after_send_delay", 10, 0)
         self.cover_keep_days = self._config_int("cover_keep_days", 7, 0)
         self.max_concurrent = self._config_int("max_concurrent", 1, 1)
-        self.cooldown_seconds = self._config_int("cooldown_seconds", 30, 0)
+        self.cooldown_seconds = self._config_int("cooldown_seconds", 15, 0)
         self.max_file_size_mb = self._config_int("max_file_size_mb", 90, 0)
         self.pdf_cache_max = self._config_int("pdf_cache_max", 30, 0)
         self.min_free_disk_mb = self._config_int("min_free_disk_mb", 200, 0)
         self.default_pdf_quality = max(1, min(100, self._config_int("default_pdf_quality", 85, 1)))
+        self.private_only = self._config_bool("private_only", True)
+        self.allowed_users = self._config_str_set("allowed_users")
         self.allowed_groups = self._config_str_set("allowed_groups")
-        self.progress_updates = bool(self.config.get("progress_updates", True))
+        self.progress_updates = self._config_bool("progress_updates", True)
         self.progress_interval = self._config_int("progress_interval", 8, 3)
         self.auto_cleanup_days = self._config_int("auto_cleanup_days", 0, 0)
+
+        jm_impl = str(self.config.get("jm_client_impl", "api") or "api").strip().lower()
+        if jm_impl not in {"api", "html"}:
+            logger.warning(f"未知 jm_client_impl={jm_impl!r}，已回退为 api")
+            jm_impl = "api"
+        self.jm_client_impl = jm_impl
+        self.jm_fallback_client = self._config_bool("jm_fallback_client", True)
+        self.jm_proxy = str(self.config.get("jm_proxy", "") or "").strip()
+        self.jm_timeout = max(5, min(120, self._config_int("jm_timeout", 20, 5)))
+        self.jm_retry_times = max(1, min(10, self._config_int("jm_retry_times", 5, 1)))
+        self.jm_domains = self._config_str_list("jm_domains")
+        self.jm_cookies = str(self.config.get("jm_cookies", "") or "").strip()
+        self._last_render_skipped = 0
+
         self.sent_albums_path = self.global_base_dir / "sent_albums.json"
         self._sent_albums: Dict[str, float] = self._load_sent_albums()
         # 列表里的临时序号：{user_key: {"platform","ids","at"}}，只放内存，30 分钟过期
         self._recent_ids: Dict[str, Dict[str, Any]] = {}
 
-        if not self.config.get("enable_jm_log", False):
+        if not self._config_bool("enable_jm_log", False):
             JmModuleConfig.disable_jm_log()
 
         self._background_tasks: set = set()
@@ -283,16 +312,38 @@ class JmComicPlugin(PicaMixin, Star):
             value = default
         return max(minimum, value)
 
-    def _config_str_set(self, key: str) -> set:
+    def _config_bool(self, key: str, default: bool) -> bool:
+        raw = self.config.get(key, default)
+        if isinstance(raw, bool):
+            return raw
+        if raw is None:
+            return default
+        return str(raw).strip().lower() in ("1", "true", "yes", "on", "是")
+
+    def _config_str_list(self, key: str) -> List[str]:
         raw = self.config.get(key, [])
         if isinstance(raw, str):
-            raw = raw.replace(",", " ").split()
+            raw = raw.replace(",", " ").replace("\n", " ").split()
         if not isinstance(raw, (list, tuple, set)):
-            return set()
-        return {str(item).strip() for item in raw if str(item).strip()}
+            return []
+        result: List[str] = []
+        seen = set()
+        for item in raw:
+            text = str(item).strip()
+            if text and text not in seen:
+                seen.add(text)
+                result.append(text)
+        return result
+
+    def _config_str_set(self, key: str) -> set:
+        return set(self._config_str_list(key))
+
+    @staticmethod
+    def _is_valid_sent_album_id(album_id: str) -> bool:
+        return bool(re.fullmatch(r"(?:\d+|pica_[0-9a-f]{6,})", str(album_id).strip(), flags=re.IGNORECASE))
 
     def _load_sent_albums(self) -> Dict[str, float]:
-        """读取「已经发过的本子」记录，用于随机推荐去重。"""
+        """读取「已经发过的本子」记录，用于随机推荐去重（兼容 JM 与哔咔）。"""
         try:
             if not self.sent_albums_path.is_file():
                 return {}
@@ -304,8 +355,8 @@ class JmComicPlugin(PicaMixin, Star):
             return {}
         result: Dict[str, float] = {}
         for key, value in data.items():
-            key = str(key)
-            if not key.isdigit():
+            key = str(key).strip()
+            if not self._is_valid_sent_album_id(key):
                 continue
             try:
                 result[key] = float(value)
@@ -326,7 +377,7 @@ class JmComicPlugin(PicaMixin, Star):
         """记录已发送的本子；超过 1000 条时按时间淘汰最旧的。"""
         album_id = str(album_id).strip()
         # JM 的本子 ID 是纯数字；哔咔的是 24 位十六进制，统一加 pica_ 前缀隔离
-        if not re.fullmatch(r"(?:\d+|pica_[0-9a-f]{6,})", album_id, flags=re.IGNORECASE):
+        if not self._is_valid_sent_album_id(album_id):
             return
         self._sent_albums[album_id] = time.time()
         if len(self._sent_albums) > 1000:
@@ -402,11 +453,18 @@ class JmComicPlugin(PicaMixin, Star):
         return None
 
     async def _warmup(self):
+        # 仅在网页端作为主线路且未指定自定义 option_file 时预热 HTML 域名，避免 api 模式下多余外网探测
+        if self.jm_client_impl != "html" and not self.option_file:
+            self._need_warmup = False
+            return
         try:
-            await asyncio.to_thread(JmModuleConfig.get_html_domain)
+            await asyncio.wait_for(
+                asyncio.to_thread(JmModuleConfig.get_html_domain),
+                timeout=15,
+            )
             self._need_warmup = False
         except Exception as exc:
-            logger.warning(f"预热域名失败: {exc}")
+            logger.debug(f"预热域名失败（不影响后续按需发现）: {exc}")
 
     def _get_sem(self) -> asyncio.Semaphore:
         if self._sem is None:
@@ -464,11 +522,27 @@ class JmComicPlugin(PicaMixin, Star):
             return []
         return sorted(files, key=self._natural_key)
 
+    @staticmethod
+    def _stop_event(event: AstrMessageEvent):
+        """明确告知 AstrBot 本条指令已由插件消费，避免透传给 LLM 触发闲聊。"""
+        stopper = getattr(event, "stop_event", None)
+        if callable(stopper):
+            try:
+                stopper()
+            except Exception:
+                pass
+
     def _check_access(self, event: AstrMessageEvent) -> Optional[str]:
-        if not self.allowed_groups:
-            return None
-        group_id = event.get_group_id()
+        sender_id = str(event.get_sender_id() or "").strip()
+        if self.allowed_users and sender_id not in self.allowed_users:
+            return "你没有权限使用该插件"
+        group_getter = getattr(event, "get_group_id", None)
+        group_id = group_getter() if callable(group_getter) else None
         if not group_id:
+            return None
+        if self.private_only:
+            return "本插件已设置为仅限私聊使用"
+        if not self.allowed_groups:
             return None
         if str(group_id) in self.allowed_groups:
             return None
@@ -499,31 +573,104 @@ class JmComicPlugin(PicaMixin, Star):
             logger.error(f"发送消息失败: {exc}")
 
     # ------------------------------------------------------------------
-    # jmcomic 选项
+    # jmcomic 选项与容错调用
     # ------------------------------------------------------------------
-    async def _get_option(self, user_id: str = None) -> Optional["JmOption"]:
+    @staticmethod
+    def _parse_cookie_string(raw: str) -> Dict[str, str]:
+        cookies: Dict[str, str] = {}
+        for part in str(raw or "").split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" in part:
+                key, value = part.split("=", 1)
+                key, value = key.strip(), value.strip()
+                if key and value:
+                    cookies[key] = value
+            elif len(part) >= 8:
+                cookies["AVS"] = part
+        return cookies
+
+    @staticmethod
+    def _normalize_jm_proxy(raw: str) -> Any:
+        proxy = str(raw or "").strip()
+        if not proxy:
+            return None
+        lowered = proxy.lower()
+        if lowered in {"system", "clash", "v2ray"}:
+            return lowered
+        if "://" in proxy:
+            return {"http": proxy, "https": proxy}
+        return proxy
+
+    def _build_jm_option_dict(self, impl: Optional[str] = None) -> Dict[str, Any]:
+        active_impl = (impl or self.jm_client_impl or "api").strip().lower()
+        if active_impl not in {"api", "html"}:
+            active_impl = "api"
+        meta_data: Dict[str, Any] = {"timeout": self.jm_timeout}
+        proxies = self._normalize_jm_proxy(self.jm_proxy)
+        if proxies is not None:
+            meta_data["proxies"] = proxies
+        cookies = self._parse_cookie_string(self.jm_cookies)
+        if cookies:
+            meta_data["cookies"] = cookies
+        client_cfg: Dict[str, Any] = {
+            "impl": active_impl,
+            "retry_times": self.jm_retry_times,
+            "postman": {"meta_data": meta_data},
+        }
+        if self.jm_domains:
+            client_cfg["domain"] = {active_impl: list(self.jm_domains)}
+        return {"client": client_cfg}
+
+    def _jm_candidate_impls(self) -> List[str]:
+        primary = self.jm_client_impl if self.jm_client_impl in {"api", "html"} else "api"
+        if not self.jm_fallback_client:
+            return [primary]
+        secondary = "html" if primary == "api" else "api"
+        return [primary, secondary]
+
+    async def _get_option(
+        self, user_id: str = None, impl_override: Optional[str] = None
+    ) -> Optional["JmOption"]:
         if self._need_warmup and (self._warmup_task is None or self._warmup_task.done()):
             self._warmup_task = self._start_task(self._warmup)
         try:
             if self.option_file and Path(self.option_file).exists():
                 option = await asyncio.to_thread(create_option_by_file, self.option_file)
+                if impl_override and hasattr(option, "client") and hasattr(option.client, "impl"):
+                    option.client.impl = impl_override
             else:
-                option = await asyncio.to_thread(JmOption.default)
-            option.dir_rule.base_dir = str(self._user_base_dir(user_id, create=True))
-            try:
-                rule_dsl = str(getattr(option.dir_rule, "rule_dsl", "") or "")
-                if rule_dsl and "Bd" not in rule_dsl and not self._warned_no_bd:
-                    self._warned_no_bd = True
-                    logger.warning(
-                        "自定义 option_file 的 dir_rule 未包含 Bd（基础目录规则），"
-                        f"下载文件可能落在 {option.dir_rule.base_dir} 之外，插件将跳过自动清理"
-                    )
-            except Exception:
-                pass
+                option_dict = self._build_jm_option_dict(impl=impl_override)
+                construct = getattr(JmOption, "construct", None)
+                if callable(construct):
+                    option = await asyncio.to_thread(construct, option_dict, cover_default=True)
+                else:
+                    option = await asyncio.to_thread(JmOption.default)
+            if option is None:
+                return None
+            if hasattr(option, "dir_rule") and option.dir_rule is not None:
+                option.dir_rule.base_dir = str(self._user_base_dir(user_id, create=True))
+                try:
+                    rule_dsl = str(getattr(option.dir_rule, "rule_dsl", "") or "")
+                    if rule_dsl and "Bd" not in rule_dsl and not self._warned_no_bd:
+                        self._warned_no_bd = True
+                        logger.warning(
+                            "自定义 option_file 的 dir_rule 未包含 Bd（基础目录规则），"
+                            f"下载文件可能落在 {option.dir_rule.base_dir} 之外，插件将跳过自动清理"
+                        )
+                except Exception:
+                    pass
             return option
         except Exception as exc:
             logger.error(f"创建 JmOption 失败: {exc}")
             return None
+
+    async def _get_option_for_impl(self, user_id: str = None, impl: Optional[str] = None):
+        try:
+            return await self._get_option(user_id, impl_override=impl)
+        except TypeError:
+            return await self._get_option(user_id)
 
     async def _run_sync(self, func, *args, **kwargs):
         loop = asyncio.get_running_loop()
@@ -535,9 +682,9 @@ class JmComicPlugin(PicaMixin, Star):
         except (DownloadCancelledException, _JobCancelled):
             raise
         except MissingAlbumPhotoException as exc:
-            raise RuntimeError(f"本子/章节不存在: {exc}") from exc
+            raise RuntimeError(f"本子/章节不存在或需要登录态: {exc}") from exc
         except RequestRetryAllFailException as exc:
-            raise RuntimeError(f"请求重试失败，请稍后重试: {exc}") from exc
+            raise RuntimeError(f"请求多次重试仍失败（请检查网络/代理或稍后再试）: {exc}") from exc
         except JmcomicException as exc:
             raise RuntimeError(f"jmcomic 错误: {exc}") from exc
         except Exception as exc:
@@ -549,9 +696,54 @@ class JmComicPlugin(PicaMixin, Star):
             return await asyncio.wait_for(self._run_sync(func, *args, **kwargs), timeout=timeout)
         except asyncio.TimeoutError:
             raise TimeoutError(f"操作超时（{timeout}秒）") from None
+        except (DownloadCancelledException, _JobCancelled):
+            raise
+        except MissingAlbumPhotoException:
+            raise
+        except RequestRetryAllFailException:
+            raise
+        except JmcomicException:
+            raise
         except Exception as exc:
             logger.error(traceback.format_exc())
             raise exc
+
+    async def _call_jm_with_fallback(
+        self,
+        user_id: str,
+        action_name: str,
+        invoke,
+        timeout: Optional[int] = None,
+    ):
+        """按主/备客户端顺序执行 JM 请求，失败时自动在 api ⇄ html 间切换重试。"""
+        effective_timeout = timeout or max(45, self.jm_timeout * 2)
+        impls = self._jm_candidate_impls()
+        last_exc: Optional[Exception] = None
+        for index, impl in enumerate(impls):
+            option = await self._get_option_for_impl(user_id, impl)
+            if option is None:
+                last_exc = RuntimeError("无法创建下载配置")
+                continue
+            client = option.build_jm_client()
+            try:
+                result = await self._safe_call_with_timeout(
+                    lambda c=client, o=option: invoke(c, o),
+                    effective_timeout,
+                )
+                return result, option, client, impl
+            except (DownloadCancelledException, _JobCancelled, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if index + 1 < len(impls):
+                    next_impl = impls[index + 1]
+                    logger.warning(
+                        f"JM {action_name} 使用 {impl} 线路失败（{exc}），自动切换 {next_impl} 重试"
+                    )
+                    await asyncio.sleep(0.6)
+                    continue
+                raise
+        raise last_exc or RuntimeError(f"JM {action_name} 失败")
 
     # ------------------------------------------------------------------
     # 图片目录与 PDF
@@ -627,9 +819,19 @@ class JmComicPlugin(PicaMixin, Star):
         return common
 
     @staticmethod
-    def _pdf_key(album_id: str, chapter_range: Optional[Tuple[int, int]], quality: int, max_size: int) -> str:
+    def _pdf_key(
+        album_id: str,
+        chapter_range: Optional[Tuple[int, int]],
+        quality: int,
+        max_size: int,
+        spec_override: Optional[str] = None,
+    ) -> str:
         token = re.sub(r"[^0-9A-Za-z_-]", "_", str(album_id))[:64] or "album"
-        suffix = f"_{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
+        if spec_override and str(spec_override).strip().lower() not in ("", "all", "*", "全部"):
+            clean_spec = re.sub(r"[^0-9A-Za-z_-]", "_", str(spec_override).strip())[:48]
+            suffix = f"_{clean_spec}" if clean_spec else ""
+        else:
+            suffix = f"_{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
         return f"{token}{suffix}_q{quality}_s{max_size}"
 
     def _pdf_output_path(
@@ -639,8 +841,9 @@ class JmComicPlugin(PicaMixin, Star):
         chapter_range: Optional[Tuple[int, int]],
         quality: int,
         max_size: int,
+        spec_override: Optional[str] = None,
     ) -> Tuple[Path, bool]:
-        key = self._pdf_key(album_id, chapter_range, quality, max_size)
+        key = self._pdf_key(album_id, chapter_range, quality, max_size, spec_override=spec_override)
         if self.pdf_cache_max > 0:
             return self.pdf_cache_dir / f"{key}.pdf", True
         return self._user_base_dir(user_id, create=True) / "pdfs" / f"{key}.pdf", False
@@ -683,9 +886,22 @@ class JmComicPlugin(PicaMixin, Star):
         max_size: int,
     ) -> Tuple[bool, str]:
         """同步执行，调用方必须放到线程里跑。"""
+        ok, error, skipped = self._render_pdf_detailed(image_files, output_pdf, quality, max_size)
+        self._last_render_skipped = skipped
+        return ok, error
+
+    def _render_pdf_detailed(
+        self,
+        image_files: List[Path],
+        output_pdf: Path,
+        quality: int,
+        max_size: int,
+    ) -> Tuple[bool, str, int]:
+        """同步生成 PDF：单张损坏/截断图片自动跳过，无损模式异常时自动降级重编码，避免整本失败。"""
         if not PDF_AVAILABLE:
-            return False, "PDF 库未安装"
+            return False, "PDF 库未安装", 0
         workdir: Optional[str] = None
+        skipped = 0
         try:
             output_pdf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -703,44 +919,81 @@ class JmComicPlugin(PicaMixin, Star):
                     return str(candidate)
                 return tempfile.mkdtemp(prefix="jm_pdf_")
 
+            def encode_all_via_pil(files: List[Path], target_quality: int, target_max_size: int) -> Tuple[List[str], int]:
+                nonlocal workdir
+                if workdir is None:
+                    workdir = make_workdir()
+                resample = getattr(PILImage, "Resampling", PILImage).LANCZOS
+                encoded: List[str] = []
+                bad_count = 0
+                for index, file in enumerate(files):
+                    try:
+                        if not file.is_file() or file.stat().st_size == 0:
+                            bad_count += 1
+                            continue
+                        with PILImage.open(file) as image:
+                            image.load()
+                            work = ImageOps.exif_transpose(image)
+                            work = self._flatten_for_pdf(work)
+                            if target_max_size > 0:
+                                work.thumbnail((target_max_size, target_max_size), resample)
+                            target = Path(workdir) / f"{index:05d}.jpg"
+                            work.save(target, "JPEG", quality=target_quality, optimize=True)
+                            encoded.append(str(target))
+                    except Exception as img_exc:
+                        bad_count += 1
+                        logger.warning(f"跳过损坏图片 {file.name}: {img_exc}")
+                return encoded, bad_count
+
             paths: List[str] = []
             lossless = max_size <= 0 and quality >= 95
             if lossless:
                 # 原图直通：JPEG 不重新编码，PDF 体积可控且无二次损失
                 for file in image_files:
-                    if file.suffix.lower() in (".jpg", ".jpeg"):
-                        paths.append(str(file))
-                    else:
-                        if workdir is None:
-                            workdir = make_workdir()
-                        target = Path(workdir) / f"{len(paths):05d}.jpg"
-                        with PILImage.open(file) as image:
-                            image.load()
-                            self._flatten_for_pdf(image).save(target, "JPEG", quality=95)
-                        paths.append(str(target))
+                    try:
+                        if not file.is_file() or file.stat().st_size == 0:
+                            skipped += 1
+                            continue
+                        if file.suffix.lower() in (".jpg", ".jpeg"):
+                            paths.append(str(file))
+                        else:
+                            if workdir is None:
+                                workdir = make_workdir()
+                            target = Path(workdir) / f"{len(paths):05d}.jpg"
+                            with PILImage.open(file) as image:
+                                image.load()
+                                self._flatten_for_pdf(image).save(target, "JPEG", quality=95)
+                            paths.append(str(target))
+                    except Exception as img_exc:
+                        skipped += 1
+                        logger.warning(f"跳过损坏图片 {file.name}: {img_exc}")
             else:
-                workdir = make_workdir()
-                resample = getattr(PILImage, "Resampling", PILImage).LANCZOS
-                for index, file in enumerate(image_files):
-                    with PILImage.open(file) as image:
-                        image.load()
-                        work = ImageOps.exif_transpose(image)
-                        work = self._flatten_for_pdf(work)
-                        if max_size > 0:
-                            work.thumbnail((max_size, max_size), resample)
-                        target = Path(workdir) / f"{index:05d}.jpg"
-                        work.save(target, "JPEG", quality=quality, optimize=True)
-                        paths.append(str(target))
+                paths, skipped = encode_all_via_pil(image_files, quality, max_size)
 
-            with open(output_pdf, "wb") as stream:
-                # img2pdf 的 *images 是可变参数，传列表会被当成单个对象而产出空 PDF
-                img2pdf.convert(*paths, outputstream=stream)
+            if not paths:
+                return False, "没有可用于生成 PDF 的有效图片", skipped
+
+            try:
+                with open(output_pdf, "wb") as stream:
+                    # img2pdf 的 *images 是可变参数，传列表会被当成单个对象而产出空 PDF
+                    img2pdf.convert(*paths, outputstream=stream)
+            except Exception as convert_exc:
+                if not lossless:
+                    raise
+                # 无损直通遇到异常 JPEG（如 CMYK/带透明通道/异常头）时自动回退为 PIL 重编码
+                logger.warning(f"原图直通转 PDF 失败，自动回退重编码: {convert_exc}")
+                paths, skipped = encode_all_via_pil(image_files, 92, 0)
+                if not paths:
+                    return False, f"PDF 转换失败且无有效图片: {convert_exc}", skipped
+                with open(output_pdf, "wb") as stream:
+                    img2pdf.convert(*paths, outputstream=stream)
+
             if output_pdf.stat().st_size < 200:
-                return False, f"PDF 内容异常（{output_pdf.stat().st_size} 字节）"
-            return True, ""
+                return False, f"PDF 内容异常（{output_pdf.stat().st_size} 字节）", skipped
+            return True, "", skipped
         except Exception as exc:
             logger.error(f"PDF 生成失败: {exc}\n{traceback.format_exc()}")
-            return False, str(exc)
+            return False, str(exc), skipped
         finally:
             if workdir:
                 shutil.rmtree(workdir, ignore_errors=True)
@@ -753,14 +1006,20 @@ class JmComicPlugin(PicaMixin, Star):
         quality: int,
         max_size: int,
         image_files: List[Path],
+        spec_override: Optional[str] = None,
     ) -> Optional[Path]:
-        target, cacheable = self._pdf_output_path(user_id, album_id, chapter_range, quality, max_size)
+        target, cacheable = self._pdf_output_path(
+            user_id, album_id, chapter_range, quality, max_size, spec_override=spec_override
+        )
         if cacheable and target.exists() and target.stat().st_size > 0:
             logger.info(f"命中 PDF 缓存: {target.name}")
             return target
         target.parent.mkdir(parents=True, exist_ok=True)
         temp_target = target.with_name(target.name + ".part")
-        ok, error = await asyncio.to_thread(self._render_pdf, image_files, temp_target, quality, max_size)
+        ok, error, skipped = await asyncio.to_thread(
+            self._render_pdf_detailed, image_files, temp_target, quality, max_size
+        )
+        self._last_render_skipped = skipped
         if not ok:
             temp_target.unlink(missing_ok=True)
             raise RuntimeError(f"PDF 生成失败: {error}")
@@ -772,9 +1031,19 @@ class JmComicPlugin(PicaMixin, Star):
     # ------------------------------------------------------------------
     # 打包
     # ------------------------------------------------------------------
-    def _zip_path(self, user_dir: Path, album_id: str, chapter_range: Optional[Tuple[int, int]]) -> Path:
+    def _zip_path(
+        self,
+        user_dir: Path,
+        album_id: str,
+        chapter_range: Optional[Tuple[int, int]],
+        spec_override: Optional[str] = None,
+    ) -> Path:
         token = re.sub(r"[^0-9A-Za-z_-]", "_", str(album_id))[:64] or "album"
-        suffix = f"_{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
+        if spec_override and str(spec_override).strip().lower() not in ("", "all", "*", "全部"):
+            clean_spec = re.sub(r"[^0-9A-Za-z_-]", "_", str(spec_override).strip())[:48]
+            suffix = f"_{clean_spec}" if clean_spec else ""
+        else:
+            suffix = f"_{chapter_range[0]}-{chapter_range[1]}" if chapter_range else ""
         return user_dir / f"{token}{suffix}.zip"
 
     def _write_zip(self, base: Path, dirs: List[Path], zip_path: Path) -> int:
@@ -995,25 +1264,56 @@ class JmComicPlugin(PicaMixin, Star):
         reporter = _ProgressReporter(
             self, event, album_id, chapter_range, self.progress_interval
         )
-        option = await self._get_option(user_id)
+        option = None
+        result = None
+        impls = self._jm_candidate_impls()
+        for index, impl in enumerate(impls):
+            if cancel_event.is_set():
+                raise _JobCancelled()
+            option = await self._get_option_for_impl(user_id, impl)
+            if option is None:
+                if index + 1 < len(impls):
+                    continue
+                await self._safe_send(event, "无法创建下载配置，请检查 option_file 配置")
+                return []
+
+            control = None
+            if DownloadControl is not None:
+                control = DownloadControl()
+                job["control"] = control
+                if cancel_event.is_set():
+                    control.cancel("用户主动停止")
+
+            downloader_class = self._create_downloader(chapter_range, reporter)
+            download_kwargs: Dict[str, Any] = {"downloader": downloader_class}
+            if control is not None and _DOWNLOAD_ALBUM_HAS_CONTROL:
+                download_kwargs["control"] = control
+
+            job["stage"] = f"下载图片({impl})"
+            try:
+                result = await self._safe_call(download_album, album_id, option, **download_kwargs)
+                break
+            except (DownloadCancelledException, _JobCancelled, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                if cancel_event.is_set():
+                    raise _JobCancelled()
+                if index + 1 < len(impls):
+                    next_impl = impls[index + 1]
+                    logger.warning(
+                        f"本子 {album_id} 使用 {impl} 线路下载失败（{exc}），自动切换 {next_impl} 重试"
+                    )
+                    await self._safe_send(
+                        event,
+                        f"主线路（{impl}）拉取失败，正在自动切换备用线路（{next_impl}）重试…",
+                    )
+                    await asyncio.sleep(0.8)
+                    continue
+                raise
+
         if option is None:
             await self._safe_send(event, "无法创建下载配置，请检查 option_file 配置")
             return []
-
-        control = None
-        if DownloadControl is not None:
-            control = DownloadControl()
-            job["control"] = control
-            if cancel_event.is_set():
-                control.cancel("用户主动停止")
-
-        downloader_class = self._create_downloader(chapter_range, reporter)
-        download_kwargs: Dict[str, Any] = {"downloader": downloader_class}
-        if control is not None and _DOWNLOAD_ALBUM_HAS_CONTROL:
-            download_kwargs["control"] = control
-
-        job["stage"] = "下载图片"
-        result = await self._safe_call(download_album, album_id, option, **download_kwargs)
         if isinstance(result, tuple) and len(result) == 2:
             album = result[0]
         else:
@@ -1102,9 +1402,10 @@ class JmComicPlugin(PicaMixin, Star):
                     pdf_path = alt_path
                     sent_quality, sent_size = fallback_quality, fallback_size
 
+        skipped_note = f"，跳过 {self._last_render_skipped} 张损坏图片" if self._last_render_skipped > 0 else ""
         caption = (
             f"本子 {album_id} 下载完成，已转换为 PDF"
-            f"（质量={sent_quality}{'，已自动降级' if sent_quality != quality else ''}）："
+            f"（质量={sent_quality}{'，已自动降级' if sent_quality != quality else ''}{skipped_note}）："
         )
         if cancel_event.is_set():
             raise _JobCancelled()
@@ -1188,17 +1489,21 @@ class JmComicPlugin(PicaMixin, Star):
         if targets:
             await asyncio.to_thread(self._delete_paths_safely, user_dir, targets)
 
-    def _cleanup_expired(self, days: int) -> int:
-        """删除所有用户目录下超过 N 天未修改的文件/文件夹，返回清理数量。"""
+    def _cleanup_expired(self, days: int, only_user_id: Optional[str] = None) -> int:
+        """删除超过 N 天未修改的文件/文件夹，返回清理数量。指定 only_user_id 时只清理该用户目录。"""
         if days <= 0:
             return 0
         cutoff = time.time() - days * 86400
         removed = 0
-        try:
-            user_dirs = [path for path in self.global_base_dir.iterdir() if path.is_dir()]
-        except OSError as exc:
-            logger.error(f"读取下载根目录失败 {self.global_base_dir}: {exc}")
-            return 0
+        if only_user_id is not None:
+            target_dir = self._user_base_dir(only_user_id)
+            user_dirs = [target_dir] if target_dir.is_dir() else []
+        else:
+            try:
+                user_dirs = [path for path in self.global_base_dir.iterdir() if path.is_dir()]
+            except OSError as exc:
+                logger.error(f"读取下载根目录失败 {self.global_base_dir}: {exc}")
+                return 0
 
         for user_dir in user_dirs:
             if user_dir.name in {"cache", "covers"}:  # 缓存/封面由 pdf_cache_max、cover_keep_days 单独管理
@@ -1250,11 +1555,6 @@ class JmComicPlugin(PicaMixin, Star):
     # ------------------------------------------------------------------
     async def _do_search(self, event: AstrMessageEvent, keyword: str, page: int):
         try:
-            option = await self._get_option(event.get_sender_id())
-            if option is None:
-                await self._safe_send(event, "无法创建下载配置")
-                return
-            client = option.build_jm_client()
             search_kwargs = {
                 "search_query": keyword,
                 "page": page,
@@ -1264,7 +1564,12 @@ class JmComicPlugin(PicaMixin, Star):
                 "category": JmMagicConstants.CATEGORY_ALL,
                 "sub_category": None,
             }
-            search_page = await self._safe_call_with_timeout(client.search, 60, **search_kwargs)
+            search_page, _opt, _client, _impl = await self._call_jm_with_fallback(
+                event.get_sender_id(),
+                "搜索",
+                lambda client, _o: client.search(**search_kwargs),
+                timeout=max(60, self.jm_timeout * 2),
+            )
             content = search_page.content if hasattr(search_page, "content") else list(search_page or [])
             if not content:
                 await self._safe_send(event, "没有找到相关本子")
@@ -1278,27 +1583,29 @@ class JmComicPlugin(PicaMixin, Star):
                 lines.append(f"{index}. ID: {album_id} | {title[:60]}")
             lines.append(f"共{getattr(search_page, 'total', len(content))}条")
             self._remember_ids(self._safe_user_dir(event.get_sender_id()), "jm", ids)
-            lines.append("直接回「/jm 序号」下载，例如 /jm 3")
+            lines.append("直接回「/jm 序号」下载，或「/jm d 序号」看详情")
             await self._safe_send(event, "\n".join(lines))
         except (asyncio.TimeoutError, TimeoutError):
-            await self._safe_send(event, "搜索超时，请稍后重试")
+            await self._safe_send(event, "搜索超时，请稍后重试（可在配置中调大 jm_timeout 或设置代理）")
         except Exception as exc:
             logger.error(traceback.format_exc())
             await self._safe_send(event, f"搜索失败: {exc}")
 
     async def _do_ranking(self, event: AstrMessageEvent, rank_type: str, page: int):
         try:
-            option = await self._get_option(event.get_sender_id())
-            if option is None:
-                await self._safe_send(event, "无法创建下载配置")
-                return
-            client = option.build_jm_client()
-            if rank_type == "month":
-                result = await self._safe_call_with_timeout(client.month_ranking, 60, page=page)
-            elif rank_type == "week":
-                result = await self._safe_call_with_timeout(client.week_ranking, 60, page=page)
-            else:
-                result = await self._safe_call_with_timeout(client.day_ranking, 60, page=page)
+            def fetch_rank(client, _o):
+                if rank_type == "month":
+                    return client.month_ranking(page=page)
+                if rank_type == "week":
+                    return client.week_ranking(page=page)
+                return client.day_ranking(page=page)
+
+            result, _opt, _client, _impl = await self._call_jm_with_fallback(
+                event.get_sender_id(),
+                "排行榜",
+                fetch_rank,
+                timeout=max(60, self.jm_timeout * 2),
+            )
             content = result.content if hasattr(result, "content") else list(result or [])
             if not content:
                 await self._safe_send(event, "暂无数据")
@@ -1311,7 +1618,7 @@ class JmComicPlugin(PicaMixin, Star):
                 lines.append(f"{index}. ID: {album_id} | {title[:60]}")
             lines.append(f"共{len(content)}条")
             self._remember_ids(self._safe_user_dir(event.get_sender_id()), "jm", ids)
-            lines.append("直接回「/jm 序号」下载，例如 /jm 3")
+            lines.append("直接回「/jm 序号」下载，或「/jm d 序号」看详情")
             await self._safe_send(event, "\n".join(lines))
         except (asyncio.TimeoutError, TimeoutError):
             await self._safe_send(event, "获取排行榜超时，请稍后重试")
@@ -1319,22 +1626,37 @@ class JmComicPlugin(PicaMixin, Star):
             logger.error(traceback.format_exc())
             await self._safe_send(event, f"获取排行榜失败: {exc}")
 
-    async def _do_detail(self, event: AstrMessageEvent, album_id: str):
+    async def _do_detail(
+        self,
+        event: AstrMessageEvent,
+        album_id: str,
+        *,
+        header: Optional[str] = None,
+        prefetched: Optional[Tuple[Any, Any]] = None,
+    ) -> bool:
         try:
-            option = await self._get_option(event.get_sender_id())
-            if option is None:
-                await self._safe_send(event, "无法创建下载配置")
-                return
-            client = option.build_jm_client()
-            album: "JmAlbumDetail" = await self._safe_call(client.get_album_detail, album_id)
+            if prefetched is not None:
+                album, client = prefetched
+            else:
+                album, _opt, client, _impl = await self._call_jm_with_fallback(
+                    event.get_sender_id(),
+                    f"详情({album_id})",
+                    lambda c, _o: c.get_album_detail(album_id),
+                    timeout=max(45, self.jm_timeout * 2),
+                )
 
-            lines = [
-                f"标题：{album.title}",
-                f"作者：{album.author}",
-                f"收藏数：{album.likes}",
-                f"章节数：{len(album)}",
-            ]
-            lines.append(f"标签：{'、'.join(album.tags) if album.tags else '无'}")
+            lines: List[str] = []
+            if header:
+                lines.append(header)
+            lines.extend(
+                [
+                    f"标题：{album.title}",
+                    f"作者：{album.author}",
+                    f"收藏数：{album.likes}",
+                    f"章节数：{len(album)}",
+                    f"标签：{'、'.join(album.tags) if album.tags else '无'}",
+                ]
+            )
 
             if len(album) > 0:
                 lines.append("章节列表：")
@@ -1347,20 +1669,37 @@ class JmComicPlugin(PicaMixin, Star):
                 lines.append("该本子暂无章节")
 
             message_chain = [Plain("\n".join(lines))]
-            try:
-                cover_filename = f"cover_{album_id}_{int(time.time())}.jpg"
-                cover_path = self.cover_dir / cover_filename
-                await self._run_sync(client.download_album_cover, album_id, str(cover_path))
-                if os.name != "nt" and cover_path.exists():
-                    cover_path.chmod(0o644)
-                message_chain.append(MsgImage.fromFileSystem(str(cover_path)))
-            except Exception as exc:
-                logger.warning(f"下载封面失败: {exc}")
+            if client is not None and hasattr(client, "download_album_cover"):
+                try:
+                    cover_filename = f"cover_{album_id}_{int(time.time())}.jpg"
+                    cover_path = self.cover_dir / cover_filename
+                    await asyncio.wait_for(
+                        self._run_sync(client.download_album_cover, album_id, str(cover_path)),
+                        timeout=30,
+                    )
+                    if cover_path.exists() and cover_path.stat().st_size > 0:
+                        if os.name != "nt":
+                            cover_path.chmod(0o644)
+                        message_chain.append(MsgImage.fromFileSystem(str(cover_path)))
+                except Exception as exc:
+                    logger.warning(f"下载封面失败: {exc}")
 
             await event.send(event.chain_result(message_chain))
+            return True
+        except (asyncio.TimeoutError, TimeoutError):
+            await self._safe_send(event, f"获取本子 {album_id} 详情超时，请稍后重试")
+            return False
+        except MissingAlbumPhotoException as exc:
+            logger.warning(f"本子 {album_id} 不存在或需要登录态: {exc}")
+            await self._safe_send(
+                event,
+                f"获取详情失败：本子 {album_id} 不存在或仅登录可见（可在配置中确保 jm_client_impl=api 或填写 jm_cookies）",
+            )
+            return False
         except Exception as exc:
             logger.error(traceback.format_exc())
             await self._safe_send(event, f"获取详情失败: {exc}")
+            return False
 
     # ------------------------------------------------------------------
     # 随机推荐
@@ -1396,56 +1735,103 @@ class JmComicPlugin(PicaMixin, Star):
         return period, keyword
 
     async def _do_rand(self, event: AstrMessageEvent, period: str, keyword: str):
-        """从榜单（或搜索结果）随机挑一本没发过的，然后发详情。"""
+        """从榜单（或搜索结果）随机挑一本没发过且详情可访问的本子，失效候选自动跳过。"""
         try:
-            option = await self._get_option(event.get_sender_id())
-            if option is None:
-                await self._safe_send(event, "无法创建下载配置")
-                return
-            client = option.build_jm_client()
-            picked: Optional[str] = None
-            for _ in range(3):
-                page = random.randint(1, 5)
-                if keyword:
-                    result = await self._safe_call_with_timeout(
-                        client.search,
-                        60,
-                        search_query=keyword,
-                        page=page,
-                        main_tag=0,
-                        order_by=JmMagicConstants.ORDER_BY_LATEST,
-                        time=JmMagicConstants.TIME_ALL,
-                        category=JmMagicConstants.CATEGORY_ALL,
-                        sub_category=None,
-                    )
-                elif period == "month":
-                    result = await self._safe_call_with_timeout(client.month_ranking, 60, page=page)
-                elif period == "week":
-                    result = await self._safe_call_with_timeout(client.week_ranking, 60, page=page)
-                else:
-                    result = await self._safe_call_with_timeout(client.day_ranking, 60, page=page)
+            user_id = event.get_sender_id()
+            pages_to_try = random.sample(range(1, 6), k=3)
+            candidates: List[str] = []
+            seen_candidates = set()
+            last_client = None
+
+            for page in pages_to_try:
+                def fetch_page(client, _o, p=page):
+                    if keyword:
+                        return client.search(
+                            search_query=keyword,
+                            page=p,
+                            main_tag=0,
+                            order_by=JmMagicConstants.ORDER_BY_LATEST,
+                            time=JmMagicConstants.TIME_ALL,
+                            category=JmMagicConstants.CATEGORY_ALL,
+                            sub_category=None,
+                        )
+                    if period == "month":
+                        return client.month_ranking(page=p)
+                    if period == "week":
+                        return client.week_ranking(page=p)
+                    return client.day_ranking(page=p)
+
+                result, _opt, client, _impl = await self._call_jm_with_fallback(
+                    user_id,
+                    "随机榜单",
+                    fetch_page,
+                    timeout=max(60, self.jm_timeout * 2),
+                )
+                last_client = client
                 content = result.content if hasattr(result, "content") else list(result or [])
-                fresh = [
-                    str(item[0])
-                    for item in content
-                    if str(item[0]).isdigit() and str(item[0]) not in self._sent_albums
-                ]
-                if fresh:
-                    picked = random.choice(fresh)
+                for item in content:
+                    cid = str(item[0])
+                    if cid.isdigit() and cid not in self._sent_albums and cid not in seen_candidates:
+                        seen_candidates.add(cid)
+                        candidates.append(cid)
+                if len(candidates) >= 8:
                     break
-            if picked is None:
+
+            if not candidates:
                 await self._safe_send(
                     event, "这批都推荐过了，等会儿再试；也可以换个关键词：/jm rand 关键词"
                 )
                 return
+
+            random.shuffle(candidates)
             label = f"「{keyword}」" if keyword else self._RAND_LABELS.get(period, "今日榜")
-            self._remember_ids(self._safe_user_dir(event.get_sender_id()), "jm", [picked])
+
+            # 若客户端支持 get_album_detail，先做多候选预校验：坏本子/需登录本子自动跳过，绝不报错中断
+            if last_client is not None and hasattr(last_client, "get_album_detail"):
+                max_probes = min(6, len(candidates))
+                last_err: Optional[Exception] = None
+                for picked in candidates[:max_probes]:
+                    try:
+                        album, _opt, detail_client, _impl = await self._call_jm_with_fallback(
+                            user_id,
+                            f"随机详情({picked})",
+                            lambda c, _o, aid=picked: c.get_album_detail(aid),
+                            timeout=max(45, self.jm_timeout * 2),
+                        )
+                    except Exception as exc:
+                        last_err = exc
+                        logger.warning(f"/jm rand 候选 {picked} 不可用，自动跳过: {exc}")
+                        continue
+                    self._remember_ids(self._safe_user_dir(user_id), "jm", [picked])
+                    header = (
+                        f"随机推荐（{label}）：本子 {picked}\n"
+                        f"直接回「/jm 1」下载这本\n"
+                        f"──────────"
+                    )
+                    ok = await self._do_detail(
+                        event, picked, header=header, prefetched=(album, detail_client)
+                    )
+                    if ok is not False:
+                        self._mark_album_sent(picked)
+                    return
+
+                await self._safe_send(
+                    event,
+                    f"连续尝试了 {max_probes} 本候选都无法拉取详情（最后错误：{last_err}），请检查网络/代理或稍后再试",
+                )
+                return
+
+            # 兼容精简单测桩客户端（未提供 get_album_detail）
+            picked = candidates[0]
+            self._remember_ids(self._safe_user_dir(user_id), "jm", [picked])
             await self._safe_send(
-                event, f"随机推荐（{label}）：本子 {picked}，详情如下\n"
-                       f"直接回「/jm 1」下载这本"
+                event,
+                f"随机推荐（{label}）：本子 {picked}，详情如下\n"
+                f"直接回「/jm 1」下载这本",
             )
-            await self._do_detail(event, picked)
-            self._mark_album_sent(picked)
+            ok = await self._do_detail(event, picked)
+            if ok is not False:
+                self._mark_album_sent(picked)
         except (asyncio.TimeoutError, TimeoutError):
             await self._safe_send(event, "获取随机推荐超时，请稍后重试")
         except Exception as exc:
@@ -1601,6 +1987,10 @@ class JmComicPlugin(PicaMixin, Star):
         "清理": "clean",
         "清除": "clean",
         "clear": "clean",
+        "status": "status",
+        "状态": "status",
+        "诊断": "status",
+        "check": "status",
         "help": "help",
         "帮助": "help",
         "说明": "help",
@@ -1703,7 +2093,7 @@ class JmComicPlugin(PicaMixin, Star):
         except ValueError as exc:
             return [event.plain_result(str(exc))]
         self._start_task(self._do_search, event, keyword, page)
-        return []
+        return [event.plain_result(f"正在搜索「{keyword}」…")]
 
     async def _accept_ranking(self, event: AstrMessageEvent, args: List[str]):
         denied = self._check_access(event)
@@ -1714,19 +2104,22 @@ class JmComicPlugin(PicaMixin, Star):
         except ValueError as exc:
             return [event.plain_result(str(exc))]
         self._start_task(self._do_ranking, event, rank_type, page)
-        return []
+        return [event.plain_result(f"正在获取 {rank_type} 榜第 {page} 页…")]
 
     async def _accept_detail(self, event: AstrMessageEvent, args: List[str]):
         denied = self._check_access(event)
         if denied:
             return [event.plain_result(denied)]
         if not args:
-            return [event.plain_result("请提供本子ID，例如：/jm d 123")]
+            return [event.plain_result("请提供本子ID或列表序号，例如：/jm d 123")]
         album_id = args[0]
+        alias = self._resolve_alias(self._safe_user_dir(event.get_sender_id()), "jm", album_id)
+        if alias:
+            album_id = alias
         if not album_id.isdigit():
             return [event.plain_result(f"本子ID必须是数字：{album_id}")]
-        await self._do_detail(event, album_id)
-        return []
+        self._start_task(self._do_detail, event, album_id)
+        return [event.plain_result(f"正在获取本子 {album_id} 详情…")]
 
     async def _accept_rand(self, event: AstrMessageEvent, args: List[str]):
         denied = self._check_access(event)
@@ -1737,7 +2130,8 @@ class JmComicPlugin(PicaMixin, Star):
         except ValueError as exc:
             return [event.plain_result(str(exc))]
         self._start_task(self._do_rand, event, period, keyword)
-        return []
+        label = f"「{keyword}」" if keyword else self._RAND_LABELS.get(period, "今日榜")
+        return [event.plain_result(f"正在从{label}随机挑选可用本子…")]
 
     async def _accept_stop(self, event: AstrMessageEvent, args: List[str]):
         user_key = self._safe_user_dir(event.get_sender_id())
@@ -1765,8 +2159,35 @@ class JmComicPlugin(PicaMixin, Star):
         if denied:
             return [event.plain_result(denied)]
         days = self.auto_cleanup_days or 7
-        removed = await asyncio.to_thread(self._cleanup_expired, days)
-        return [event.plain_result(f"已清理 {removed} 个超过 {days} 天未使用的文件/目录")]
+        is_admin_fn = getattr(event, "is_admin", None)
+        is_admin = bool(is_admin_fn()) if callable(is_admin_fn) else False
+        only_user = None if is_admin else event.get_sender_id()
+        removed = await asyncio.to_thread(self._cleanup_expired, days, only_user)
+        scope = "所有用户" if is_admin else "你的"
+        return [event.plain_result(f"已清理{scope} {removed} 个超过 {days} 天未使用的文件/目录")]
+
+    async def _accept_status(self, event: AstrMessageEvent, args: List[str]):
+        denied = self._check_access(event)
+        if denied:
+            return [event.plain_result(denied)]
+        free_mb = self._free_space_mb()
+        free_text = f"{free_mb:.0f} MB" if free_mb is not None else "未知"
+        pdf_cnt = len(list(self.pdf_cache_dir.glob("*.pdf"))) if self.pdf_cache_dir.is_dir() else 0
+        jm_sent = sum(1 for k in self._sent_albums if k.isdigit())
+        pica_sent = sum(1 for k in self._sent_albums if k.lower().startswith("pica_"))
+        mode_text = f"仅私聊" if self.private_only else "私聊+群聊"
+        user_wl = f"{len(self.allowed_users)} 人" if self.allowed_users else "不限"
+        pica_channel = self._pica_str("pica_channel") or "2"
+        lines = [
+            f"【JM & 哔咔插件状态 v{VERSION}】",
+            f"访问模式：{mode_text}（用户白名单：{user_wl}）",
+            f"JM 线路：主={self.jm_client_impl}，自动切换={'开' if self.jm_fallback_client else '关'}，超时={self.jm_timeout}s，重试={self.jm_retry_times}次",
+            f"JM 代理：{'已配置' if self.jm_proxy else '直连'} | 自定义 option_file：{'已启用' if self.option_file else '未启用'}",
+            f"哔咔状态：{'已配置' if self._pica_configured() else '未配置'} | 默认通道={pica_channel} | 代理={'已配置' if self._pica_str('pica_proxy') else '直连'}",
+            f"磁盘剩余：{free_text} | PDF 缓存：{pdf_cnt}/{self.pdf_cache_max}",
+            f"去重记录：JM {jm_sent} 本 / 哔咔 {pica_sent} 本 | 进行中任务：{self._running_downloads}/{self.max_concurrent}",
+        ]
+        return [event.plain_result("\n".join(lines))]
 
     @staticmethod
     def _help_text() -> str:
@@ -1774,7 +2195,7 @@ class JmComicPlugin(PicaMixin, Star):
             "【禁漫 / JMComic】按常用程度排：\n"
             "\n"
             "/jm 123              下载本子 123，自动转 PDF\n"
-            "/jm rand             随机推荐一本（发过的跳过）\n"
+            "/jm rand             随机推荐一本（自动跳过失效与发过的）\n"
             "/jm 关键词            直接搜索，等于 /jm s\n"
             "/jm 123 1-5          只下第 1~5 章\n"
             "\n"
@@ -1784,14 +2205,15 @@ class JmComicPlugin(PicaMixin, Star):
             "/jm z 123            打包成 ZIP\n"
             "/jm stop             停止下载\n"
             "/jm r week           排行榜：day / week / month\n"
-            "/jm d 123            只看详情，不下载\n"
+            "/jm d 123            只看详情，不下载（也支持列表序号）\n"
+            "/jm status           查看线路、代理、缓存与磁盘状态\n"
             "/jm clean            立即清理过期文件\n"
             "/jm help             这条说明\n"
             "\n"
-            "不想记 ID：搜完/看完榜单后直接回「/jm 序号」，\n"
+            "不想记 ID：搜完/看完榜单后直接回「/jm 序号」下载或「/jm d 序号」看详情，\n"
             "比如列表里第 3 本，就发 /jm 3（序号 30 分钟内有效）。\n"
             "\n"
-            "中文子命令也认：下载、搜索、排行、详情、随机、停止、清理、帮助。\n"
+            "中文子命令也认：下载、搜索、排行、详情、随机、停止、清理、状态、帮助。\n"
             "哔咔漫画用 /pica，需先在配置里填 pica_account / pica_password。\n"
         )
 
@@ -1814,8 +2236,11 @@ class JmComicPlugin(PicaMixin, Star):
             results = await self._accept_stop(event, args)
         elif sub == "clean":
             results = await self._accept_clean(event, args)
+        elif sub == "status":
+            results = await self._accept_status(event, args)
         else:
             results = [event.plain_result(self._help_text())]
+        self._stop_event(event)
         for result in results:
             yield result
 
@@ -1824,7 +2249,9 @@ class JmComicPlugin(PicaMixin, Star):
         tokens = event.message_str.strip().split()
         if tokens and tokens[0].lstrip("/#!").lower().startswith("jmz"):
             tokens = tokens[1:]
-        for result in await self._accept_download(event, tokens, pack=True):
+        results = await self._accept_download(event, tokens, pack=True)
+        self._stop_event(event)
+        for result in results:
             yield result
 
     @filter.command("jms")
@@ -1832,7 +2259,9 @@ class JmComicPlugin(PicaMixin, Star):
         tokens = event.message_str.strip().split()
         if tokens and tokens[0].lstrip("/#!").lower().startswith("jms"):
             tokens = tokens[1:]
-        for result in await self._accept_search(event, tokens):
+        results = await self._accept_search(event, tokens)
+        self._stop_event(event)
+        for result in results:
             yield result
 
     @filter.command("jmr")
@@ -1840,17 +2269,23 @@ class JmComicPlugin(PicaMixin, Star):
         tokens = event.message_str.strip().split()
         if tokens and tokens[0].lstrip("/#!").lower().startswith("jmr"):
             tokens = tokens[1:]
-        for result in await self._accept_ranking(event, tokens):
+        results = await self._accept_ranking(event, tokens)
+        self._stop_event(event)
+        for result in results:
             yield result
 
     @filter.command("pica")
     async def command_pica(self, event: AstrMessageEvent):
-        for result in await self._accept_pica_entry(event):
+        results = await self._accept_pica_entry(event)
+        self._stop_event(event)
+        for result in results:
             yield result
 
     @filter.command("bika")
     async def command_bika(self, event: AstrMessageEvent):
-        for result in await self._accept_pica_entry(event):
+        results = await self._accept_pica_entry(event)
+        self._stop_event(event)
+        for result in results:
             yield result
 
     async def terminate(self):
