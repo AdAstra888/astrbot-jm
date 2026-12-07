@@ -90,9 +90,18 @@ class PicaClient:
         self.image_quality = quality if quality in self._IMAGE_QUALITIES else "original"
         self.token = (token or "").strip()
         self._session: Optional[aiohttp.ClientSession] = None
-        self._login_lock = asyncio.Lock()
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._login_lock: Optional[asyncio.Lock] = None
+        self._login_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         if not self.token:
             self._load_token()
+
+    def _get_login_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._login_lock is None or self._login_lock_loop is not loop:
+            self._login_lock = asyncio.Lock()
+            self._login_lock_loop = loop
+        return self._login_lock
 
     def _channel_order(self) -> List[str]:
         preferred = self._active_channel if self._active_channel in self._CHANNELS else self.channel
@@ -102,17 +111,33 @@ class PicaClient:
     # 会话与签名
     # ------------------------------------------------------------------
     async def _get_session(self) -> aiohttp.ClientSession:
+        running_loop = asyncio.get_running_loop()
+        if (
+            self._session is not None
+            and not self._session.closed
+            and self._session_loop is not None
+            and (self._session_loop.is_closed() or self._session_loop is not running_loop)
+        ):
+            try:
+                if not self._session_loop.is_closed():
+                    await self._session.close()
+            except Exception:
+                pass
+            self._session = None
+            self._session_loop = None
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self.timeout),
                 connector=aiohttp.TCPConnector(ssl=False if not self.verify_ssl else None),
             )
+            self._session_loop = running_loop
         return self._session
 
     async def close(self):
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        self._session_loop = None
 
     def _headers(self, path: str, method: str, channel: Optional[str] = None) -> Dict[str, str]:
         ts = str(int(time.time()))
@@ -251,11 +276,14 @@ class PicaClient:
     async def ensure_token(self, force: bool = False) -> str:
         if self.token and not force:
             return self.token
-        async with self._login_lock:
-            if self.token and not force:
+        stale_token = self.token
+        async with self._get_login_lock():
+            if self.token and (not force or self.token != stale_token):
                 return self.token
-            if force and (not self.account or not self.password):
-                raise PicaAuthError("手动配置的 pica_token 已失效，请更新 pica_token 或改用账号密码登录")
+            if force:
+                self.token = ""
+                if not self.account or not self.password:
+                    raise PicaAuthError("手动配置的 pica_token 已失效，请更新 pica_token 或改用账号密码登录")
             return await self.login()
 
     async def login(self) -> str:

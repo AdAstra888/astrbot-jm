@@ -262,19 +262,34 @@ class PicaMixin:
     def _parse_pica_tokens(cls, tokens: List[str]) -> Tuple[str, str, Dict[str, str]]:
         positional: List[str] = []
         extra: Dict[str, str] = {}
-        for token in tokens:
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
             if token.startswith("--"):
-                key, _, value = token[2:].partition("=")
-                if key in ("quality", "max-size") and value:
-                    extra[key] = value
+                body = token[2:]
+                if not body:
+                    raise ValueError(f"参数格式错误: {token}")
+                if "=" in body:
+                    key, value = body.split("=", 1)
+                elif index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
+                    key, value = body, tokens[index + 1]
+                    index += 1
+                else:
+                    raise ValueError(f"--{body} 缺少取值")
+                key = key.strip().lower()
+                if key in ("quality", "max-size") and value.strip():
+                    extra[key] = value.strip()
+                    index += 1
                     continue
                 raise ValueError(f"未知参数: {token}")
             positional.append(token)
+            index += 1
         if not positional:
             raise ValueError("用法：/pica <本子ID> [章节，如 1-5 或 1,3,5]")
         comic_id = positional[0].strip()
         if not re.fullmatch(r"[0-9A-Za-z]{6,40}", comic_id):
-            raise ValueError(f"哔咔本子 ID 格式不对: {comic_id}")
+            hint = "（若使用的是列表序号，可能已过期，请重新搜索）" if comic_id.isdigit() else ""
+            raise ValueError(f"哔咔本子 ID 格式不对: {comic_id}{hint}")
         spec = positional[1] if len(positional) > 1 else "all"
         if len(positional) > 2:
             raise ValueError("参数太多，只支持一个章节表达式")
@@ -337,6 +352,8 @@ class PicaMixin:
                     spec_override=spec_token,
                 )
                 if cacheable and cached.exists() and cached.stat().st_size > 0:
+                    if hasattr(self, "_touch_file"):
+                        self._touch_file(cached)
                     if await self._send_file(
                         event,
                         cached,
@@ -971,9 +988,17 @@ class PicaMixin:
         denied = self._check_access(event)
         if denied:
             return [event.plain_result(denied)]
+        raw_tokens = (event.message_str or "").strip().split()
+        if raw_tokens:
+            head = raw_tokens[0].lstrip("/#!").lower()
+            if head.startswith("pica") or head.startswith("bika"):
+                raw_tokens = raw_tokens[1:]
+        explicit_search = bool(
+            raw_tokens and _PICA_SUBCOMMANDS.get(raw_tokens[0].lower()) == "search"
+        )
         sub, args = self._split_pica_subcommand(event.message_str)
         user_key = self._safe_user_dir(event.get_sender_id())
-        if sub == "search" and args and args[0].isdigit():
+        if sub == "search" and not explicit_search and args and args[0].isdigit():
             alias = self._resolve_alias(user_key, "pica", args[0])
             if alias:
                 sub, args = "download", [alias] + args[1:]
@@ -1012,13 +1037,21 @@ class PicaMixin:
         if sub == "detail":
             if not args:
                 return [event.plain_result("用法：/pica d <本子ID或序号>")]
-            self._start_task(self._do_pica_detail, event, args[0])
+            target_id = args[0].strip()
+            if not re.fullmatch(r"[0-9A-Za-z]{6,40}", target_id):
+                hint = "（列表序号可能已过期，请重新搜索）" if target_id.isdigit() else ""
+                return [event.plain_result(f"哔咔本子 ID 格式不对: {target_id}{hint}")]
+            self._start_task(self._do_pica_detail, event, target_id)
             return [event.plain_result("正在获取哔咔详情…")]
         if sub == "eps":
             if not args:
                 return [event.plain_result("用法：/pica eps <本子ID或序号> [页码]")]
-            page = int(args[1]) if len(args) > 1 and args[1].isdigit() else 1
-            self._start_task(self._do_pica_episodes, event, args[0], page)
+            target_id = args[0].strip()
+            if not re.fullmatch(r"[0-9A-Za-z]{6,40}", target_id):
+                hint = "（列表序号可能已过期，请重新搜索）" if target_id.isdigit() else ""
+                return [event.plain_result(f"哔咔本子 ID 格式不对: {target_id}{hint}")]
+            page = max(1, int(args[1])) if len(args) > 1 and args[1].isdigit() else 1
+            self._start_task(self._do_pica_episodes, event, target_id, page)
             return [event.plain_result("正在获取章节列表…")]
         if sub == "rank":
             rank_type = "week"
@@ -1065,6 +1098,8 @@ class PicaMixin:
             return [event.plain_result("PDF 库未安装，请先执行：pip install img2pdf Pillow")]
         try:
             comic_id, spec, extra = self._parse_pica_tokens(args)
+            if pack and extra:
+                raise ValueError("/pica z 不支持 --quality/--max-size，打包始终使用原图")
             ranges = self._parse_chapter_spec(spec)
             quality = self._parse_int(
                 extra.get("quality", self.default_pdf_quality), "quality", 1, 100

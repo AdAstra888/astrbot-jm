@@ -73,7 +73,9 @@ def _install_stubs():
     jm = types.ModuleType("jmcomic")
     jm.JmAlbumDetail = object
     jm.JmModuleConfig = types.SimpleNamespace(
-        disable_jm_log=lambda: None, get_html_domain=lambda: "example.com"
+        disable_jm_log=lambda: None,
+        get_html_domain=lambda: "example.com",
+        DEFAULT_PROXIES={},
     )
     jm.JmOption = types.SimpleNamespace(default=staticmethod(lambda: None))
     jm.JmcomicException = type("JmcomicException", (Exception,), {})
@@ -1350,7 +1352,7 @@ def test_status_command(tmp_path: Path):
 
     plugin = build_plugin(tmp_path)
     res = asyncio.run(plugin._accept_status(_FakeEvent(user="u1"), []))
-    assert res and "v3.6.2" in res[0].text and "主=api" in res[0].text
+    assert res and "v3.6.3" in res[0].text and "主=api" in res[0].text
 
 
 def test_call_jm_fallback_when_build_client_fails(tmp_path: Path):
@@ -1685,6 +1687,240 @@ def test_pica_string_code_401_reauth(tmp_path: Path):
     assert data == {"comics": []} and client.token == "new-tok"
 
 
+def test_jm_option_dir_rule_isolates_multi_chapter_albums(tmp_path: Path):
+    plugin = build_plugin(tmp_path)
+    opt_dict = plugin._build_jm_option_dict()
+    assert opt_dict["dir_rule"] == {"rule": "Bd / Aid / {Pindex:03d}_{Pid}"}
+
+
+def test_jm_download_partial_failure_survives_secondary_exception(tmp_path: Path):
+    import asyncio
+    import threading
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_client_impl = "api"
+    plugin.jm_fallback_client = True
+
+    user_dir = plugin._user_base_dir("u1", create=True)
+    photo_dir = user_dir / "999" / "001_999"
+    photo_dir.mkdir(parents=True)
+    Image.new("RGB", (20, 20), (10, 20, 30)).save(photo_dir / "001.jpg")
+
+    class _Album:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, i):
+            return "p1"
+
+    tried = []
+    orig_download = plugin_module.download_album
+
+    def _fake_download_album(album_id, option, **kwargs):
+        tried.append(option.impl)
+        if option.impl == "api":
+            dler = _types.SimpleNamespace(
+                download_failed_image=[("img2", "404")],
+                download_failed_photo=[],
+            )
+            return (_Album(), dler)
+        # 模拟备用网页线路遇到“仅登录可见”直接抛异常：不应丢弃主线路已下载的 001.jpg
+        raise plugin_module.MissingAlbumPhotoException("html login required")
+
+    async def _fake_get_option(user_id=None, impl_override=None):
+        return _types.SimpleNamespace(
+            impl=impl_override,
+            decide_image_save_dir=lambda p: str(photo_dir),
+        )
+
+    sent_files = []
+
+    async def _fake_send_file(event, path, caption):
+        sent_files.append((path, caption))
+        return True
+
+    plugin_module.download_album = _fake_download_album
+    try:
+        plugin._get_option = _fake_get_option
+        plugin._send_file = _fake_send_file
+        ev = _FakeEvent()
+        targets = asyncio.run(
+            plugin._download_and_send(ev, "999", True, None, 85, 0, {"cancel": threading.Event()})
+        )
+    finally:
+        plugin_module.download_album = orig_download
+
+    assert tried == ["api", "html"], tried
+    assert len(sent_files) == 1 and sent_files[0][0].exists()
+    assert any(str(p).endswith(".zip") for p in targets)
+
+
+def test_jm_chapter_range_zip_only_packs_selected_chapters(tmp_path: Path):
+    import asyncio
+    import threading
+    import types as _types
+
+    plugin = build_plugin(tmp_path)
+    plugin.jm_fallback_client = False
+
+    user_dir = plugin._user_base_dir("u1", create=True)
+    ch1 = user_dir / "777" / "001_7771"
+    ch2 = user_dir / "777" / "002_7772"
+    ch1.mkdir(parents=True)
+    ch2.mkdir(parents=True)
+    (ch1 / "1.jpg").write_bytes(b"ch1-img")
+    (ch2 / "1.jpg").write_bytes(b"ch2-img")
+
+    class _Album:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            return ["p1", "p2"][i]
+
+    orig_download = plugin_module.download_album
+    plugin_module.download_album = lambda aid, opt, **kw: (
+        _Album(),
+        _types.SimpleNamespace(download_failed_image=[], download_failed_photo=[]),
+    )
+    try:
+        async def _fake_opt(user_id=None, impl_override=None):
+            mapping = {"p1": ch1, "p2": ch2}
+            return _types.SimpleNamespace(decide_image_save_dir=lambda p: str(mapping[p]))
+
+        plugin._get_option = _fake_opt
+        plugin._send_file = lambda ev, p, c: asyncio.sleep(0, result=True)
+        ev = _FakeEvent()
+        targets = asyncio.run(
+            plugin._download_and_send(ev, "777", True, (2, 2), 85, 0, {"cancel": threading.Event()})
+        )
+    finally:
+        plugin_module.download_album = orig_download
+
+    zip_files = [p for p in targets if p.suffix == ".zip"]
+    assert len(zip_files) == 1
+    with zipfile.ZipFile(zip_files[0]) as zf:
+        names = zf.namelist()
+    assert len(names) == 1 and "002_7772/1.jpg" in names[0], names
+    assert (user_dir / "777") not in targets
+    assert ch2.resolve() in [p.resolve() for p in targets]
+
+
+def test_jm_proxy_normalization_and_reload_restore(tmp_path: Path):
+    p_with_proxy = plugin_module.JmComicPlugin(
+        context=None,
+        config={"download_dir": str(tmp_path / "d1"), "jm_proxy": "127.0.0.1:7890"},
+    )
+    assert plugin_module.JmModuleConfig.DEFAULT_PROXIES == {
+        "http": "http://127.0.0.1:7890",
+        "https": "http://127.0.0.1:7890",
+    }
+    assert p_with_proxy._normalize_jm_proxy("direct") == {}
+
+    # 清空 jm_proxy 后重新初始化插件，全局 DEFAULT_PROXIES 必须恢复初始值而非残留旧代理
+    p_cleared = plugin_module.JmComicPlugin(
+        context=None,
+        config={"download_dir": str(tmp_path / "d2"), "jm_proxy": ""},
+    )
+    assert p_cleared._normalize_jm_proxy("") is None
+    assert plugin_module.JmModuleConfig.DEFAULT_PROXIES == {}
+
+
+def test_pdf_cache_hit_updates_mtime_for_lru_and_send_file_missing(tmp_path: Path):
+    import asyncio
+    import os
+    import time
+
+    plugin = build_plugin(tmp_path)
+    plugin.pdf_cache_max = 2
+    img = tmp_path / "1.jpg"
+    Image.new("RGB", (20, 20), (1, 2, 3)).save(img)
+
+    p1 = asyncio.run(plugin._build_pdf("u1", "101", None, 80, 0, [img]))
+    p2 = asyncio.run(plugin._build_pdf("u1", "102", None, 80, 0, [img]))
+    old_ts = time.time() - 3600
+    mid_ts = time.time() - 1800
+    os.utime(p1, (old_ts, old_ts))
+    os.utime(p2, (mid_ts, mid_ts))
+
+    # 再次命中 101 应刷新其 mtime，使其变为最近使用；随后新增 103 时应淘汰 102 而保留 101
+    asyncio.run(plugin._build_pdf("u1", "101", None, 80, 0, [img]))
+    p3 = asyncio.run(plugin._build_pdf("u1", "103", None, 80, 0, [img]))
+    assert p1.exists() and p3.exists()
+    assert not p2.exists(), "LRU 应淘汰最久未命中的 102 而非刚被命中的 101"
+
+    # 待发送文件意外不存在时 _send_file 应安全返回 False 而非抛 FileNotFoundError
+    ev = _FakeEvent()
+    ok = asyncio.run(plugin._send_file(ev, tmp_path / "missing.pdf", "测试"))
+    assert ok is False
+
+
+def test_pica_space_flags_explicit_search_and_expired_alias(tmp_path: Path):
+    import asyncio
+
+    from pica.client import PicaAuthError, PicaClient
+
+    parse = plugin_module.JmComicPlugin._parse_pica_tokens
+    assert parse(["abc123", "1-2", "--quality", "70", "--MAX-SIZE", "1600"]) == (
+        "abc123",
+        "1-2",
+        {"quality": "70", "max-size": "1600"},
+    )
+
+    plugin = build_plugin(tmp_path)
+    plugin.config["pica_token"] = "tok"
+    captured = []
+    plugin._start_task = lambda fn, *a: captured.append((fn.__name__, a))
+
+    # /pica z 不允许传 --quality
+    res_zip = asyncio.run(
+        plugin._accept_pica_download(_FakeEvent(user="u1"), ["abc123", "--quality=60"], pack=True)
+    )
+    assert res_zip and "不支持" in res_zip[0].text
+
+    # 即使存在序号 1 缓存，显式 /pica s 1 也必须是搜索而不是被劫持为下载
+    user_key = plugin._safe_user_dir("u1")
+    plugin._remember_ids(user_key, "pica", ["abcdef0123456789abcdef01"])
+    asyncio.run(plugin._accept_pica_entry(_FakeEvent(user="u1", message="/pica s 1")))
+    assert captured[-1][0] == "_do_pica_search" and captured[-1][1][1] == "1"
+
+    # 序号不存在/过期时 /pica d 9 应直接拦截提示，不发无效网络请求
+    before_len = len(captured)
+    res_expired = asyncio.run(plugin._accept_pica_entry(_FakeEvent(user="u1", message="/pica d 9")))
+    assert len(captured) == before_len
+    assert res_expired and "过期" in res_expired[0].text
+
+    # 并发 401 强制刷新只应触发一次 login，且纯 token 失败后清空失效内存 token
+    login_calls = {"n": 0}
+    c_reauth = PicaClient(account="u", password="p", token="stale")
+
+    async def _fake_login():
+        login_calls["n"] += 1
+        await asyncio.sleep(0.02)
+        c_reauth.token = "refreshed"
+        return "refreshed"
+
+    c_reauth.login = _fake_login
+
+    async def _concurrent_refresh():
+        return await asyncio.gather(
+            c_reauth.ensure_token(force=True),
+            c_reauth.ensure_token(force=True),
+        )
+
+    t1, t2 = asyncio.run(_concurrent_refresh())
+    assert (t1, t2) == ("refreshed", "refreshed") and login_calls["n"] == 1
+
+    c_manual = PicaClient(token="dead-manual-token")
+    try:
+        asyncio.run(c_manual.ensure_token(force=True))
+    except PicaAuthError:
+        assert c_manual.token == ""
+    else:
+        raise AssertionError("应当抛出 PicaAuthError")
+
+
 def main() -> int:
     import shutil
     import os
@@ -1757,6 +1993,12 @@ def main() -> int:
         test_jm_download_out_of_range_chapter_shows_clear_error,
         test_pica_chapter_timeout_skips_only_that_chapter,
         test_pica_string_code_401_reauth,
+        test_jm_option_dir_rule_isolates_multi_chapter_albums,
+        test_jm_download_partial_failure_survives_secondary_exception,
+        test_jm_chapter_range_zip_only_packs_selected_chapters,
+        test_jm_proxy_normalization_and_reload_restore,
+        test_pdf_cache_hit_updates_mtime_for_lru_and_send_file_missing,
+        test_pica_space_flags_explicit_search_and_expired_alias,
     ]
     for index, test in enumerate(tests):
         case_dir = base / f"{index:02d}_{test.__name__}"

@@ -2,7 +2,15 @@
 # -*- coding: utf-8 -*-
 
 """
-JMComic & PicACG 下载插件 - 3.6.2
+JMComic & PicACG 下载插件 - 3.6.3
+
+3.6.3 修复（第三轮深度源码审计）：
+- 修复 JM 多章本子在未自定义 option_file 时沿用 jmcomic 默认 Bd/Pname 目录规则，导致不同本子的“第1話”等同名章节落入同一目录串页、复用旧本子图片及按章误计清理数量的问题（统一隔离为 Bd / Aid / {Pindex:03d}_{Pid}）
+- 修复 JM 下载在主线路部分缺页并切换备用线路补采时，若备用线路抛错（如网页端仅登录可见或域名不可达）会直接丢弃主线路已下载图片并整本失败的问题
+- 修复 JM 指定章节范围打包 ZIP 时误将同本子目录下历史缓存的其他章节一并打入压缩包，以及 ZIP 模式在无公共父目录时漏清理章节目录的问题
+- 修复清空 jm_proxy 重载插件后 JmModuleConfig.DEFAULT_PROXIES 残留旧代理的问题；支持 jm_proxy 填写 host:port 自动补齐 http:// 以及 direct/none 强制直连
+- 修复 PDF 缓存命中未刷新文件访问时间导致 LRU 退化为按创建时间淘汰，以及 _send_file 在极端并发清理下 stat() 未捕获异常的问题
+- 修复哔咔命令行不支持空格分隔 --quality 60、显式 /pica s <数字> 被误当成序号下载、过期序号请求详情/章节无效发包，以及并发 401 重复登录与跨事件循环锁绑定问题
 
 3.6.2 修复（第二轮深度源码审计）：
 - 修复 _ProgressReporter.start_album 对未加载 page_arr 的 JmPhotoDetail 调用 len() 恒抛 TypeError 导致进度消息失效的问题，并补齐多线程锁保护与单章页数回填
@@ -62,6 +70,7 @@ JMComic & PicACG 下载插件 - 3.6.2
 """
 
 import asyncio
+import copy
 import inspect
 import json
 import os
@@ -135,10 +144,16 @@ except ImportError:  # pragma: no cover
     PDF_AVAILABLE = False
     logger.error("PDF 库未安装，请执行: pip install img2pdf Pillow")
 
-VERSION = "3.6.2"
+VERSION = "3.6.3"
 BASE_DIR = Path(__file__).resolve().parent
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
+_HAS_INITIAL_JM_PROXIES = hasattr(JmModuleConfig, "DEFAULT_PROXIES")
+_INITIAL_JM_DEFAULT_PROXIES = (
+    copy.deepcopy(getattr(JmModuleConfig, "DEFAULT_PROXIES", None))
+    if _HAS_INITIAL_JM_PROXIES
+    else None
+)
 
 try:
     _DOWNLOAD_ALBUM_PARAMS = inspect.signature(download_album).parameters
@@ -659,16 +674,30 @@ class JmComicPlugin(PicaMixin, Star):
         if not proxy:
             return None
         lowered = proxy.lower()
-        if lowered in {"system", "clash", "v2ray"}:
+        if lowered in {"direct", "none", "off", "直连"}:
+            return {}
+        if lowered in {"system", "clash", "v2ray", "fiddler"}:
             return lowered
-        if "://" in proxy:
-            return {"http": proxy, "https": proxy}
-        return proxy
+        if "://" not in proxy:
+            proxy = f"http://{proxy}"
+        return {"http": proxy, "https": proxy}
 
     def _apply_global_jm_proxy(self):
-        """把 jm_proxy 同步给 JmModuleConfig.DEFAULT_PROXIES，确保 HTML 域名发现同样走代理。"""
+        """把 jm_proxy 同步给 JmModuleConfig.DEFAULT_PROXIES，并在清空配置重载时恢复初始默认代理。"""
         proxies = self._normalize_jm_proxy(self.jm_proxy)
-        if proxies is None or not hasattr(JmModuleConfig, "DEFAULT_PROXIES"):
+        if proxies is None:
+            proxy_builder = getattr(jmcomic, "ProxyBuilder", None)
+            sys_proxy_fn = getattr(proxy_builder, "system_proxy", None)
+            if callable(sys_proxy_fn) and hasattr(JmModuleConfig, "DEFAULT_PROXIES"):
+                try:
+                    JmModuleConfig.DEFAULT_PROXIES = sys_proxy_fn()
+                    return
+                except Exception:
+                    pass
+            if _HAS_INITIAL_JM_PROXIES:
+                JmModuleConfig.DEFAULT_PROXIES = copy.deepcopy(_INITIAL_JM_DEFAULT_PROXIES)
+            return
+        if not hasattr(JmModuleConfig, "DEFAULT_PROXIES") and not _HAS_INITIAL_JM_PROXIES:
             return
         if isinstance(proxies, dict):
             JmModuleConfig.DEFAULT_PROXIES = dict(proxies)
@@ -699,7 +728,11 @@ class JmComicPlugin(PicaMixin, Star):
         }
         if self.jm_domains:
             client_cfg["domain"] = {active_impl: list(self.jm_domains)}
-        return {"client": client_cfg}
+        # 按本子 ID + 章节序号/章节 ID 严格分目录，彻底避免 jmcomic 默认 Bd/Pname 在多章本子“第1話”上跨本子串页
+        return {
+            "dir_rule": {"rule": "Bd / Aid / {Pindex:03d}_{Pid}"},
+            "client": client_cfg,
+        }
 
     def _jm_candidate_impls(self) -> List[str]:
         primary = self.jm_client_impl if self.jm_client_impl in {"api", "html"} else "api"
@@ -942,6 +975,13 @@ class JmComicPlugin(PicaMixin, Star):
         except OSError:
             return 0.0
 
+    @staticmethod
+    def _touch_file(path: Path):
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+
     def _prune_pdf_cache(self):
         if self.pdf_cache_max <= 0:
             return
@@ -1109,7 +1149,8 @@ class JmComicPlugin(PicaMixin, Star):
         target, cacheable = self._pdf_output_path(
             user_id, album_id, chapter_range, quality, max_size, spec_override=spec_override
         )
-        if cacheable and target.exists() and target.stat().st_size > 0:
+        if cacheable and target.exists() and self._safe_mtime(target) > 0 and target.stat().st_size > 0:
+            self._touch_file(target)
             logger.info(f"命中 PDF 缓存: {target.name}")
             return target
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1232,7 +1273,12 @@ class JmComicPlugin(PicaMixin, Star):
             return False
 
     async def _send_file(self, event: AstrMessageEvent, path: Path, caption: str) -> bool:
-        size_mb = path.stat().st_size / (1024 * 1024)
+        try:
+            size_mb = path.stat().st_size / (1024 * 1024)
+        except OSError as exc:
+            logger.error(f"读取待发送文件失败 {path}: {exc}")
+            await self._safe_send(event, f"发送文件失败：文件不存在或无法读取（{exc}）")
+            return False
         if self._over_limit(path):
             await self._safe_send(
                 event,
@@ -1286,7 +1332,8 @@ class JmComicPlugin(PicaMixin, Star):
 
             if not pack:
                 cached, cacheable = self._pdf_output_path(user_id, album_id, chapter_range, quality, max_size)
-                if cacheable and cached.exists() and cached.stat().st_size > 0:
+                if cacheable and cached.exists() and self._safe_mtime(cached) > 0 and cached.stat().st_size > 0:
+                    self._touch_file(cached)
                     if await self._send_file(event, cached, f"本子 {album_id} 下载完成（缓存命中，质量={quality}）："):
                         self._mark_album_sent(album_id)
                     return
@@ -1310,7 +1357,8 @@ class JmComicPlugin(PicaMixin, Star):
                     cached, cacheable = self._pdf_output_path(
                         user_id, album_id, chapter_range, quality, max_size
                     )
-                    if cacheable and cached.exists() and cached.stat().st_size > 0:
+                    if cacheable and cached.exists() and self._safe_mtime(cached) > 0 and cached.stat().st_size > 0:
+                        self._touch_file(cached)
                         if await self._send_file(
                             event, cached, f"本子 {album_id} 下载完成（缓存命中，质量={quality}）："
                         ):
@@ -1375,6 +1423,7 @@ class JmComicPlugin(PicaMixin, Star):
         album = None
         failed_images = 0
         failed_photos = 0
+        partial_snapshot: Optional[Tuple[Any, Any, int, int, int]] = None
         impls = self._jm_candidate_impls()
         for index, impl in enumerate(impls):
             if cancel_event.is_set():
@@ -1384,6 +1433,9 @@ class JmComicPlugin(PicaMixin, Star):
             if option is None:
                 if index + 1 < len(impls):
                     continue
+                if partial_snapshot is not None:
+                    album, option, failed_images, failed_photos, reporter.done_images = partial_snapshot
+                    break
                 await self._safe_send(event, "无法创建下载配置，请检查 option_file 配置")
                 return []
 
@@ -1421,6 +1473,12 @@ class JmComicPlugin(PicaMixin, Star):
                     )
                     await asyncio.sleep(0.8)
                     continue
+                if partial_snapshot is not None:
+                    logger.warning(
+                        f"本子 {album_id} 备用线路（{impl}）补采失败（{exc}），保留前序已下载内容继续打包"
+                    )
+                    album, option, failed_images, failed_photos, reporter.done_images = partial_snapshot
+                    break
                 raise
 
             dler = None
@@ -1430,6 +1488,11 @@ class JmComicPlugin(PicaMixin, Star):
                 album = result
             failed_images = len(getattr(dler, "download_failed_image", []) or [])
             failed_photos = len(getattr(dler, "download_failed_photo", []) or [])
+            if album is not None and len(album) > 0:
+                partial_snapshot = (album, option, failed_images, failed_photos, reporter.done_images)
+            elif partial_snapshot is not None and index + 1 >= len(impls):
+                album, option, failed_images, failed_photos, reporter.done_images = partial_snapshot
+                break
             if (failed_images > 0 or failed_photos > 0) and index + 1 < len(impls):
                 next_impl = impls[index + 1]
                 logger.warning(
@@ -1487,13 +1550,14 @@ class JmComicPlugin(PicaMixin, Star):
             f"本子 {album_id}: 章节 {len(photos)}，图片 {len(image_files)}，目录 {album_root}"
         )
 
+        cleanup_root = album_root if not chapter_range else None
         cleanup_targets: List[Path] = []
         if pack:
             reporter.finish(f"正在打包 ZIP（{len(image_files)} 张图片）…")
             if cancel_event.is_set():
                 raise _JobCancelled()
             zip_base = (album_root or dirs[0]).parent
-            zip_dirs = [album_root] if album_root else dirs
+            zip_dirs = [album_root] if (album_root and not chapter_range) else dirs
             zip_path = self._zip_path(user_dir, album_id, chapter_range)
             count = await asyncio.to_thread(self._write_zip, zip_base, zip_dirs, zip_path)
             if count == 0:
@@ -1504,8 +1568,7 @@ class JmComicPlugin(PicaMixin, Star):
             if await self._send_file(event, zip_path, f"本子 {album_id} 打包完成（{count} 张图片）："):
                 self._mark_album_sent(album_id)
                 cleanup_targets.append(zip_path)
-                if album_root:
-                    cleanup_targets.append(album_root)
+                cleanup_targets.extend(self._cleanup_album_targets(cleanup_root, dirs, user_dir))
             return cleanup_targets
 
         cached, cacheable = self._pdf_output_path(user_id, album_id, chapter_range, quality, max_size)
@@ -1566,7 +1629,7 @@ class JmComicPlugin(PicaMixin, Star):
             self._mark_album_sent(album_id)
             if not cacheable:
                 cleanup_targets.append(pdf_path)
-            cleanup_targets.extend(self._cleanup_album_targets(album_root, dirs, user_dir))
+            cleanup_targets.extend(self._cleanup_album_targets(cleanup_root, dirs, user_dir))
         return cleanup_targets
 
     def _cleanup_album_targets(
@@ -1824,7 +1887,7 @@ class JmComicPlugin(PicaMixin, Star):
             message_chain = [Plain("\n".join(lines))]
             if client is not None and hasattr(client, "download_album_cover"):
                 try:
-                    cover_filename = f"cover_{album_id}_{int(time.time())}.jpg"
+                    cover_filename = f"cover_{album_id}_{time.time_ns()}.jpg"
                     cover_path = self.cover_dir / cover_filename
                     await asyncio.wait_for(
                         self._run_sync(client.download_album_cover, album_id, str(cover_path)),
@@ -2345,11 +2408,16 @@ class JmComicPlugin(PicaMixin, Star):
         mode_text = f"仅私聊" if self.private_only else "私聊+群聊"
         user_wl = f"{len(self.allowed_users)} 人" if self.allowed_users else "不限"
         pica_channel = self._pica_str("pica_channel") or "2"
+        jm_proxy_label = (
+            "强制直连"
+            if self.jm_proxy.lower() in {"direct", "none", "off", "直连"}
+            else ("已配置" if self.jm_proxy else "跟随系统/直连")
+        )
         lines = [
             f"【JM & 哔咔插件状态 v{VERSION}】",
             f"访问模式：{mode_text}（用户白名单：{user_wl}）",
             f"JM 线路：主={self.jm_client_impl}，自动切换={'开' if self.jm_fallback_client else '关'}，超时={self.jm_timeout}s，重试={self.jm_retry_times}次",
-            f"JM 代理：{'已配置' if self.jm_proxy else '直连'} | 自定义 option_file：{'已启用' if self.option_file else '未启用'}",
+            f"JM 代理：{jm_proxy_label} | 自定义 option_file：{'已启用' if self.option_file else '未启用'}",
             f"哔咔状态：{'已配置' if self._pica_configured() else '未配置'} | 默认通道={pica_channel} | 代理={'已配置' if self._pica_str('pica_proxy') else '直连'}",
             f"磁盘剩余：{free_text} | PDF 缓存：{pdf_cnt}/{self.pdf_cache_max}",
             f"去重记录：JM {jm_sent} 本 / 哔咔 {pica_sent} 本 | 进行中任务：{self._running_downloads}/{self.max_concurrent}",
